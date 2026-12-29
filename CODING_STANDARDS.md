@@ -21,11 +21,13 @@ service.
 ### Files are replaced whole
 
 Write the new content to a temporary file in the same directory, set its mode, sync it and rename it
-over the old one. A crash then leaves either the old file or the new one. Two details matter here:
+over the old one. A crash then leaves either the old file or the new one. Three details matter here:
 
 - Set the mode explicitly, whatever the umask. Unbound exits on reload when it can't read a file.
 - Give the temporary file a name that the `include` pattern in Unbound's configuration doesn't
   match.
+- Open the managed directory with `os.OpenRoot` and reach every file through it, so that neither a
+  name nor a symlink can lead outside.
 
 ### A change finishes or is undone
 
@@ -52,6 +54,17 @@ test passes whatever that function does.
 A fake of `unbound-control` shows that the service calls it, and not that DNS works. Behavior that
 depends on Unbound, such as reloads, rollbacks and cache handling, is tested against a real one, by
 sending it DNS queries. Fakes are for failures that are hard to cause for real.
+
+### Tests run with the race detector
+
+The everyday test command is `go test -race ./...`, on a developer's machine and in CI. Keep the
+tests that need no server fast enough for that.
+
+### File handling is tested on a real disk
+
+File modes, renames and symlinks are what can stop Unbound, and an in-memory filesystem doesn't
+treat them the way a disk does. Tests of that code write to `t.TempDir()`. Code that only decides
+what goes in a file needs no filesystem at all.
 
 ### Moved tests keep their assertions
 
@@ -121,11 +134,14 @@ func TestTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 
-		time.Sleep(2 * time.Second) // instant: the fake clock advances once every goroutine blocks
+		synctest.Sleep(2 * time.Second) // instant: advances the fake clock, then waits for it to settle
 		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 	})
 }
 ```
+
+HTTP code tested this way talks to `httptest.NewTestServer`, which runs in memory. A real socket
+keeps the fake clock from advancing.
 
 ### Large fixtures live in `testdata`
 
@@ -165,6 +181,40 @@ func loadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 ```
+
+### Code has to be needed
+
+Before writing something new, stop at the first of these that solves the problem: leaving it out,
+code already in this repository, the standard library, the Go toolchain or the platform, a module
+already in `go.mod`. Write what remains in its smallest form, without a factory for one type or a
+setting that nobody changes.
+
+This shortens the solution and leaves the checks alone. Validation of outside input, error handling,
+cleanup and tests stay.
+
+When the small version has a known limit, a comment says so where the limit is:
+
+```go
+// yagni: reads every managed file on each request; cache them if reads get slow.
+```
+
+### Fixes go where every caller passes
+
+A bug report names one path to the problem. Look at every caller of the function before changing it.
+One fix in the shared code also covers the callers nobody reported, which a guard at the reported
+call site doesn't.
+
+### Packages are flat and named for what they do
+
+The service is one program, so `main.go` sits at the root and there is no `cmd/` or `internal/`. It
+starts as few packages. A new one sits one level deep, has a purpose that fits in one sentence, and
+doesn't know who calls it. Layers such as `service/` or `repository/` and catch-alls such as
+`utils/` don't qualify. Imports point one way, from the HTTP handlers down, and `main` wires the
+packages together.
+
+When a package is split, state moves together with the mutex that guards it and the tests that cover
+it. If the new package can't be tested on its own, the split isn't finished.
+Tests can't import `package main`, so it holds only the code that starts the program.
 
 ### Zero values are ready to use
 
@@ -286,7 +336,10 @@ calls it.
 Wrap an error with the operation that failed and the values that identify it:
 `stubzone: write %s: %w`. The chain of wraps reads as the path to the failure, so it needs no stack
 trace. When a caller has to branch on a failure, return a sentinel or typed error it can match with
-`errors.Is` or `errors.As`.
+`errors.Is` or `errors.AsType`.
+
+Declare a sentinel once, at package level, and return that value or wrap it with `%w`. A caller
+can't match an `errors.New` written at the return site.
 
 ### Handlers return failures, and the HTTP boundary logs them
 
@@ -319,6 +372,11 @@ token's subject. A request is logged by its operation and entry, without its hea
 Before starting a goroutine, know what ends it, usually a canceled `context.Context` or a closed
 channel. Work that has to outlive the request that started it keeps the request's values without its
 cancellation through `context.WithoutCancel`.
+
+### Parallel work has a limit
+
+Work that fans out over a list uses `errgroup` with `SetLimit`, which bounds it and returns the
+first error. Don't write a worker pool or a semaphore for it.
 
 ### Channels move data, mutexes guard it
 
