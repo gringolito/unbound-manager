@@ -12,10 +12,6 @@ The GitHub Project and label vocabulary are in [docs/agents/backlog.md](docs/age
 
 Issues live in GitHub Issues (`gh` CLI).
 
-## Coding standards
-
-Every change follows [`CODING_STANDARDS.md`](CODING_STANDARDS.md).
-
 ## Code comments
 
 This project values good, readable, and easy-to-understand code over excessive comments. Do not add
