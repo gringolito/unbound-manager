@@ -80,7 +80,6 @@ func (m *Manager) stubZoneFiles() ([]zoneFile, error) {
 	return files, nil
 }
 
-// find returns the file that declares the zone and the zone's position in it.
 func find(files []zoneFile, name conf.Name) (zoneFile, int, bool) {
 	for _, file := range files {
 		i := slices.IndexFunc(file.zones, func(z conf.StubZone) bool { return z.Name == name })

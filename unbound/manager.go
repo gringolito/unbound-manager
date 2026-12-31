@@ -91,7 +91,6 @@ func NewManager(dir, config string, control Control, log *slog.Logger) (*Manager
 
 func (m *Manager) Close() error { return m.root.Close() }
 
-// checkConfig returns the main configuration with the managed directory's include replaced by files.
 func (m *Manager) checkConfig(files []string) ([]byte, error) {
 	main, err := os.ReadFile(m.config)
 	if err != nil {
@@ -338,7 +337,6 @@ func (m *Manager) restore(name string, previous []byte, existed bool) error {
 	return m.syncDir()
 }
 
-// writeTemp writes a synced temporary file and returns its name.
 func (m *Manager) writeTemp(name string, content []byte, mode fs.FileMode) (string, error) {
 	temp := name + "." + rand.Text() + tempSuffix
 

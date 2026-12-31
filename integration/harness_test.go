@@ -71,7 +71,6 @@ func prepare() error {
 		return err
 	}
 
-	// The line the README asks for.
 	_, err = fmt.Fprintf(main, "include-toplevel: \"%s/*.conf\"\n", managedDir)
 	if err != nil {
 		return err
@@ -94,7 +93,6 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 
-	// The base configuration: no DNSSEC, and stub servers on loopback addresses.
 	writeFile(t, extraConfig, "server:\n  interface: 127.0.0.1\n  module-config: \"iterator\"\n"+
 		"  do-not-query-localhost: no\n  use-syslog: no\n", 0o644)
 
