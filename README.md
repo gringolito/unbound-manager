@@ -2,13 +2,53 @@
 
 A small HTTPS API for changing specific settings of an [Unbound](https://nlnetlabs.nl/projects/unbound/) DNS resolver, without a shell or root on its host.
 
-There is no code yet. The API is defined in [api/openapi.yaml](api/openapi.yaml), and the
-requirements are in the
+The API is defined in [api/openapi.yaml](api/openapi.yaml), and the requirements are in the
 [open epics](https://github.com/gringolito/unbound-manager/issues?q=is%3Aissue+label%3Atype%3Aepic).
+The service manages stub zones so far, and there is no package yet.
 
-Check the specification with:
+## Where the settings are kept
+
+The service keeps its settings in one directory of its own, `/etc/unbound/unbound-manager.d` by
+default, which Unbound's configuration includes. The API returns what is in that directory and the
+service changes nothing outside it.
+
+Create the directory, owned by the user that runs the service and readable by Unbound:
 
 ```sh
+sudo install -d -o unbound-manager -g unbound -m 755 /etc/unbound/unbound-manager.d
+```
+
+Then add this line at the **end** of `/etc/unbound/unbound.conf` and reload Unbound:
+
+```
+include-toplevel: "/etc/unbound/unbound-manager.d/*.conf"
+```
+
+The line has to be in that file itself, and the service refuses to start without it.
+
+You can edit the files in the directory by hand. They may hold only stub zones with `name` and
+`stub-addr`, and a change through the API rewrites the file that holds the zone, without its
+comments.
+
+## Running
+
+The service needs no root. Its user has to be in the `unbound` group, to use Unbound's control
+socket, which `unbound-control` must be set up to reach.
+
+```sh
+unbound-manager -tls-cert server.crt -tls-key server.key -token-key tokens.pub
+```
+
+`-token-key` is the PEM public key (RSA, ECDSA or Ed25519) that verifies bearer tokens. The
+specification lists the claims a token needs. The service doesn't issue tokens or certificates. Run
+`unbound-manager -help` for the other flags.
+
+## Development
+
+```sh
+go test -race ./...
+golangci-lint run --build-tags=integration
+./integration/run.sh # against a real Unbound, in a container
 npx @stoplight/spectral-cli@6.17.1 lint api/openapi.yaml --fail-severity=warn
 ```
 

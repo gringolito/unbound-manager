@@ -11,6 +11,12 @@ info:
   description: |-
     Change specific settings of an Unbound resolver over HTTPS.
 
+    ## Where the settings are kept
+
+    The service keeps the settings it manages in one directory of its own on the resolver, which
+    Unbound's configuration includes. The API returns what is in that directory and changes nothing
+    outside it. In this document, the entries that the API manages are the ones in that directory.
+
     ## Successful changes
 
     A successful response to a change means that it is saved and that Unbound is answering queries
@@ -43,10 +49,15 @@ info:
     - **Sizes** are whole numbers of bytes. A size that Unbound's documentation writes as `4m` is
       `4194304` (`k`, `m` and `g` are multiples of 1024).
 
-    ## Scopes
+    ## Authentication and scopes
 
-    Every request carries a bearer token. Each operation needs one scope, given in its
-    `x-required-scope` field:
+    Every request carries a bearer token, which is a JSON Web Token with these claims:
+
+    - `sub`: who the token belongs to. It is recorded with each change.
+    - `exp`: when the token expires.
+    - `scope`: the scopes it grants, separated by spaces.
+
+    Each operation needs one scope, given in its `x-required-scope` field:
 
     - `unbound:read` reads settings.
     - `unbound:write` creates, changes and deletes them. It also allows reading.
@@ -98,7 +109,11 @@ tags:
   - name: Insecure domains
     description: Domains resolved without DNSSEC validation.
   - name: Stub zones
-    description: Zones whose queries go to specific servers.
+    description: |-
+      Zones whose queries go to specific servers.
+
+      Creating, changing or deleting a zone drops the cached answers for its names, so later queries
+      follow the change. The rest of the cache is kept.
 
 security:
   - bearerAuth: []

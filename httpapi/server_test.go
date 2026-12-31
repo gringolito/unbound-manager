@@ -1,0 +1,529 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json/v2"
+	"encoding/pem"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+	"github.com/getkin/kin-openapi/routers/gorillamux"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/gringolito/unbound-manager/conf"
+	"github.com/gringolito/unbound-manager/httpapi"
+	"github.com/gringolito/unbound-manager/unbound"
+)
+
+// zones is a fake that answers with a fixed error, or holds one zone.
+type zones struct {
+	err     error
+	stored  []conf.StubZone
+	changes []string
+}
+
+func (z *zones) StubZones() ([]conf.StubZone, error) { return z.stored, z.err }
+
+func (z *zones) FindStubZone(conf.Name) (conf.StubZone, error) {
+	if z.err != nil {
+		return conf.StubZone{}, z.err
+	}
+
+	return z.stored[0], nil
+}
+
+func (z *zones) record(change string, zone conf.StubZone) error {
+	if z.err != nil {
+		return z.err
+	}
+
+	for _, address := range zone.Addresses {
+		change += " " + address.String()
+	}
+
+	z.changes = append(z.changes, change)
+
+	return nil
+}
+
+func (z *zones) CreateStubZone(_ context.Context, zone conf.StubZone) error {
+	return z.record("create "+zone.Name.String(), zone)
+}
+
+func (z *zones) UpdateStubZone(_ context.Context, zone conf.StubZone) error {
+	return z.record("update "+zone.Name.String(), zone)
+}
+
+func (z *zones) DeleteStubZone(_ context.Context, name conf.Name) error {
+	return z.record("delete "+name.String(), conf.StubZone{})
+}
+
+func publicPEM(t *testing.T, key crypto.PublicKey) []byte {
+	t.Helper()
+
+	der, err := x509.MarshalPKIXPublicKey(key)
+	require.NoError(t, err)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+}
+
+type api struct {
+	handler http.Handler
+	zones   *zones
+	logs    *bytes.Buffer
+	key     *ecdsa.PrivateKey
+	router  routers.Router
+}
+
+func setup(t *testing.T) api {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	verifier, err := httpapi.NewVerifier(publicPEM(t, &key.PublicKey))
+	require.NoError(t, err)
+
+	doc, err := openapi3.NewLoader().LoadFromFile("../api/openapi.yaml")
+	require.NoError(t, err)
+
+	doc.Servers = openapi3.Servers{{URL: "/api/v1"}}
+	// The validator can't decode a header whose schema uses "not". Its pattern is still checked.
+	doc.Components.Headers["Location"].Value.Schema.Value.Not = nil
+	router, err := gorillamux.NewRouter(doc)
+	require.NoError(t, err)
+
+	name, err := conf.ParseName("corp.example.net")
+	require.NoError(t, err)
+	address, err := conf.ParseAddress("192.0.2.53")
+	require.NoError(t, err)
+
+	z := &zones{stored: []conf.StubZone{{Name: name, Addresses: []conf.Address{address}}}}
+	logs := &bytes.Buffer{}
+	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	return api{handler: httpapi.New(z, verifier, log), zones: z, logs: logs, key: key, router: router}
+}
+
+func sign(t *testing.T, method jwt.SigningMethod, key any, claims jwt.MapClaims) string {
+	t.Helper()
+
+	token, err := jwt.NewWithClaims(method, claims).SignedString(key)
+	require.NoError(t, err)
+
+	return token
+}
+
+func claimsFor(scope string) jwt.MapClaims {
+	return jwt.MapClaims{"sub": "ci-runner", "scope": scope, "exp": time.Now().Add(time.Hour).Unix()}
+}
+
+func (a api) token(t *testing.T, scope string) string {
+	t.Helper()
+
+	return sign(t, jwt.SigningMethodES256, a.key, claimsFor(scope))
+}
+
+// call sends a request and checks the response against the specification.
+func (a api) call(t *testing.T, method, path, token, body string) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+
+	request := httptest.NewRequestWithContext(t.Context(), method, "/api/v1"+path, strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	recorder := httptest.NewRecorder()
+	a.handler.ServeHTTP(recorder, request)
+	sent := recorder.Body.String()
+
+	route, params, err := a.router.FindRoute(request)
+	require.NoError(t, err)
+
+	validation := &openapi3filter.ResponseValidationInput{
+		RequestValidationInput: &openapi3filter.RequestValidationInput{
+			Request: request, PathParams: params, Route: route,
+		},
+		Status:  recorder.Code,
+		Header:  recorder.Header(),
+		Options: &openapi3filter.Options{IncludeResponseStatus: true},
+	}
+	validation.SetBodyBytes([]byte(sent))
+	require.NoError(t, openapi3filter.ValidateResponse(t.Context(), validation), sent)
+
+	return recorder, sent
+}
+
+type problem struct {
+	Code          string    `json:"code"`
+	Detail        string    `json:"detail"`
+	Scope         string    `json:"scope"`
+	File          string    `json:"file"`
+	UnboundOutput *[]string `json:"unboundOutput"`
+	Errors        []struct {
+		Field string `json:"field"`
+	} `json:"errors"`
+}
+
+func decode(t *testing.T, body string) problem {
+	t.Helper()
+
+	var p problem
+	require.NoError(t, json.Unmarshal([]byte(body), &p))
+
+	return p
+}
+
+func TestOperations(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, method, path, scope, body string
+		status                          int
+		want                            string
+		location                        string
+		changes                         []string
+	}{
+		{
+			name: "list", method: "GET", path: "/stub-zones", scope: "unbound:read", status: 200,
+			want: `[{"name":"corp.example.net","addresses":["192.0.2.53"]}]`,
+		},
+		{
+			name: "read", method: "GET", path: "/stub-zones/Corp.Example.NET.", scope: "unbound:write", status: 200,
+			want: `{"name":"corp.example.net","addresses":["192.0.2.53"]}`,
+		},
+		{
+			name: "create", method: "POST", path: "/stub-zones", scope: "unbound:write",
+			body:     `{"name":"Lab.Example.NET.","addresses":["192.0.2.1","2001:DB8:0::1"]}`,
+			status:   201,
+			want:     `{"name":"lab.example.net","addresses":["192.0.2.1","2001:db8::1"]}`,
+			location: "/api/v1/stub-zones/lab.example.net",
+			changes:  []string{"create lab.example.net 192.0.2.1 2001:db8::1"},
+		},
+		{
+			name: "update", method: "PUT", path: "/stub-zones/corp.example.net", scope: "unbound:read unbound:write",
+			body: `{"addresses":["192.0.2.54"]}`, status: 200,
+			want:    `{"name":"corp.example.net","addresses":["192.0.2.54"]}`,
+			changes: []string{"update corp.example.net 192.0.2.54"},
+		},
+		{
+			name: "delete", method: "DELETE", path: "/stub-zones/corp.example.net.", scope: "unbound:write",
+			status: 204, changes: []string{"delete corp.example.net"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+			token := a.token(t, tt.scope)
+
+			response, body := a.call(t, tt.method, tt.path, token, tt.body)
+
+			assert.Equal(t, tt.status, response.Code)
+			assert.Equal(t, tt.location, response.Header().Get("Location"))
+			assert.Equal(t, tt.changes, a.zones.changes)
+			assert.NotContains(t, a.logs.String(), token)
+
+			if tt.want == "" {
+				assert.Empty(t, body)
+				return
+			}
+
+			assert.JSONEq(t, tt.want, body)
+		})
+	}
+}
+
+func TestChangesAreLoggedWithTheSubject(t *testing.T) {
+	t.Parallel()
+
+	a := setup(t)
+
+	a.call(t, "DELETE", "/stub-zones/corp.example.net", a.token(t, "unbound:write"), "")
+
+	assert.Regexp(t, `level=INFO msg="change applied" request_id=\w+ operation=deleteStubZone `+
+		`subject=ci-runner status=204 entry=corp.example.net`, a.logs.String())
+}
+
+func TestRejectedTokens(t *testing.T) {
+	t.Parallel()
+
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	without := func(claim string) jwt.MapClaims {
+		claims := claimsFor("unbound:write")
+		delete(claims, claim)
+
+		return claims
+	}
+	with := func(claim string, value any) jwt.MapClaims {
+		claims := claimsFor("unbound:write")
+		claims[claim] = value
+
+		return claims
+	}
+
+	tests := []struct {
+		name  string
+		token func(*testing.T, api) string
+	}{
+		{name: "none", token: func(*testing.T, api) string { return "" }},
+		{name: "not a token", token: func(*testing.T, api) string { return "letmein" }},
+		{name: "expired", token: func(t *testing.T, a api) string {
+			return sign(t, jwt.SigningMethodES256, a.key, with("exp", time.Now().Add(-time.Minute).Unix()))
+		}},
+		{name: "not yet valid", token: func(t *testing.T, a api) string {
+			return sign(t, jwt.SigningMethodES256, a.key, with("nbf", time.Now().Add(time.Hour).Unix()))
+		}},
+		{name: "never expires", token: func(t *testing.T, a api) string {
+			return sign(t, jwt.SigningMethodES256, a.key, without("exp"))
+		}},
+		{name: "no subject", token: func(t *testing.T, a api) string {
+			return sign(t, jwt.SigningMethodES256, a.key, without("sub"))
+		}},
+		{name: "signed by another key", token: func(t *testing.T, _ api) string {
+			return sign(t, jwt.SigningMethodES256, other, claimsFor("unbound:write"))
+		}},
+		{name: "HMAC with the public key", token: func(t *testing.T, a api) string {
+			return sign(t, jwt.SigningMethodHS256, publicPEM(t, &a.key.PublicKey), claimsFor("unbound:write"))
+		}},
+		{name: "unsigned", token: func(t *testing.T, _ api) string {
+			return sign(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, claimsFor("unbound:write"))
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+			token := tt.token(t, a)
+
+			response, body := a.call(t, "DELETE", "/stub-zones/corp.example.net", token, "")
+
+			assert.Equal(t, http.StatusUnauthorized, response.Code)
+			assert.Equal(t, "unauthenticated", decode(t, body).Code)
+			assert.Empty(t, a.zones.changes)
+
+			if token != "" {
+				assert.NotContains(t, a.logs.String(), token)
+			}
+		})
+	}
+}
+
+func TestMissingScope(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ name, method, path, scope, body, want string }{
+		{name: "create with read", method: "POST", path: "/stub-zones", scope: "unbound:read", body: `{}`, want: "unbound:write"},
+		{name: "update with read", method: "PUT", path: "/stub-zones/a", scope: "unbound:read", body: `{}`, want: "unbound:write"},
+		{name: "delete with read", method: "DELETE", path: "/stub-zones/a", scope: "unbound:read", want: "unbound:write"},
+		{name: "list with none", method: "GET", path: "/stub-zones", scope: "", want: "unbound:read"},
+		{name: "read with another", method: "GET", path: "/stub-zones/a", scope: "unbound:readonly", want: "unbound:read"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+
+			response, body := a.call(t, tt.method, tt.path, a.token(t, tt.scope), tt.body)
+
+			p := decode(t, body)
+			assert.Equal(t, http.StatusForbidden, response.Code)
+			assert.Equal(t, "missing_scope", p.Code)
+			assert.Equal(t, tt.want, p.Scope)
+			assert.Contains(t, p.Detail, tt.want)
+			assert.Empty(t, a.zones.changes)
+		})
+	}
+}
+
+func TestInvalidInput(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, method, path, body string
+		fields                   []string
+	}{
+		{name: "line break in name", method: "POST", body: `{"name":"a\nserver:","addresses":["192.0.2.1"]}`, fields: []string{"/name"}},
+		{name: "quote in name", method: "POST", body: `{"name":"a\"","addresses":["192.0.2.1"]}`, fields: []string{"/name"}},
+		{name: "comment in name", method: "POST", body: `{"name":"a#","addresses":["192.0.2.1"]}`, fields: []string{"/name"}},
+		{
+			name: "every bad address", method: "POST",
+			body:   `{"name":"a","addresses":["192.0.2.1\n","192.0.2.2#","\"192.0.2.3","192.0.2.4",5,null]}`,
+			fields: []string{"/addresses/0", "/addresses/1", "/addresses/2", "/addresses/4", "/addresses/5"},
+		},
+		{name: "repeated address", method: "POST", body: `{"name":"a","addresses":["2001:db8::1","2001:DB8:0::1"]}`, fields: []string{"/addresses/1"}},
+		{name: "no fields", method: "POST", body: `{}`, fields: []string{"/name", "/addresses"}},
+		{name: "null fields", method: "POST", body: `{"name":null,"addresses":null}`, fields: []string{"/name", "/addresses"}},
+		{name: "empty list", method: "POST", body: `{"name":"a","addresses":[]}`, fields: []string{"/addresses"}},
+		{name: "unknown field", method: "POST", body: `{"name":"a","addresses":["192.0.2.1"],"a/b":1}`, fields: []string{"/a~1b"}},
+		{name: "field in another case", method: "POST", body: `{"Name":"a","addresses":["192.0.2.1"]}`, fields: []string{"/Name", "/name"}},
+		{name: "repeated field", method: "POST", body: `{"name":"a","name":"b","addresses":["192.0.2.1"]}`, fields: []string{""}},
+		{name: "not an object", method: "POST", body: `[]`, fields: []string{""}},
+		{name: "null body", method: "POST", body: `null`, fields: []string{""}},
+		{name: "two values", method: "POST", body: `{}{}`, fields: []string{""}},
+		{name: "too large", method: "POST", body: `{"name":"` + strings.Repeat("a", 1<<17) + `"}`, fields: []string{""}},
+		{name: "rename", method: "PUT", path: "/a", body: `{"name":"b","addresses":["192.0.2.1"]}`, fields: []string{"/name"}},
+		{name: "path and body", method: "PUT", path: "/a%0Ab", body: `{}`, fields: []string{"zoneName", "/addresses"}},
+		{name: "quote in path", method: "DELETE", path: "/a%22", fields: []string{"zoneName"}},
+		{name: "comment in path", method: "GET", path: "/a%23", fields: []string{"zoneName"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+
+			response, body := a.call(t, tt.method, "/stub-zones"+tt.path, a.token(t, "unbound:write"), tt.body)
+
+			p := decode(t, body)
+			assert.Equal(t, http.StatusBadRequest, response.Code)
+			assert.Equal(t, "invalid_input", p.Code)
+
+			fields := make([]string, len(p.Errors))
+			for i, e := range p.Errors {
+				fields[i] = e.Field
+			}
+
+			assert.Equal(t, tt.fields, fields)
+			assert.Empty(t, a.zones.changes)
+		})
+	}
+}
+
+func TestFailures(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		err    error
+		status int
+		want   problem
+		log    string
+	}{
+		{name: "not found", err: unbound.ErrNotFound, status: 404, want: problem{Code: "not_found", Detail: "The entry doesn't exist."}, log: "level=WARN"},
+		{
+			name: "already exists", err: &unbound.ExistsError{File: "/etc/unbound/m/lab.conf"}, status: 409,
+			want: problem{Code: "already_exists", Detail: "The entry is already declared.", File: "/etc/unbound/m/lab.conf"},
+			log:  "level=WARN",
+		},
+		{
+			name: "rejected", err: &unbound.RejectedError{Output: []string{"error: one", "error: two"}}, status: 422,
+			want: problem{Code: "change_rejected", Detail: "Unbound rejected the change.", UnboundOutput: &[]string{"error: one", "error: two"}},
+			log:  "error: two",
+		},
+		{
+			name: "stopped", err: &unbound.RejectedError{Stopped: true}, status: 422,
+			want: problem{Code: "change_rejected", Detail: "Unbound stopped after the reload. The previous files are back.", UnboundOutput: &[]string{}},
+			log:  "level=WARN",
+		},
+		{
+			name: "unreadable", err: &unbound.UnreadableError{File: "/etc/unbound/m/x.conf", Err: assert.AnError}, status: 500,
+			want: problem{Code: "unreadable_configuration", Detail: "A configuration file can't be read.", File: "/etc/unbound/m/x.conf"},
+			log:  "level=ERROR",
+		},
+		{
+			name: "internal", err: assert.AnError, status: 500,
+			want: problem{Code: "internal_error", Detail: "The service failed to handle the request."},
+			log:  assert.AnError.Error(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+			a.zones.err = tt.err
+
+			// A list can't answer 404, 409 or 422, so the status picks an operation that can.
+			method, path, body := "PUT", "/stub-zones/a", `{"addresses":["192.0.2.1"]}`
+			if tt.status == http.StatusConflict {
+				method, path, body = "POST", "/stub-zones", `{"name":"a","addresses":["192.0.2.1"]}`
+			}
+
+			response, sent := a.call(t, method, path, a.token(t, "unbound:write"), body)
+
+			assert.Equal(t, tt.status, response.Code)
+			assert.Equal(t, tt.want, decode(t, sent))
+			assert.Contains(t, a.logs.String(), tt.log)
+
+			if tt.status == http.StatusInternalServerError {
+				assert.NotContains(t, sent, assert.AnError.Error())
+			}
+		})
+	}
+}
+
+func TestVerifierKeys(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	edPublic, edPrivate, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		public  crypto.PublicKey
+		private any
+		method  jwt.SigningMethod
+	}{
+		{name: "RSA", public: &rsaKey.PublicKey, private: rsaKey, method: jwt.SigningMethodRS256},
+		{name: "Ed25519", public: edPublic, private: edPrivate, method: jwt.SigningMethodEdDSA},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			verifier, err := httpapi.NewVerifier(publicPEM(t, tt.public))
+			require.NoError(t, err)
+
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/stub-zones", http.NoBody)
+			request.Header.Set("Authorization", "Bearer "+sign(t, tt.method, tt.private, claimsFor("unbound:read")))
+
+			recorder := httptest.NewRecorder()
+			httpapi.New(&zones{}, verifier, slog.New(slog.DiscardHandler)).ServeHTTP(recorder, request)
+
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.JSONEq(t, "[]", recorder.Body.String())
+		})
+	}
+
+	for name, key := range map[string]string{"empty": "", "a secret": "hunter2", "a private key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := httpapi.NewVerifier([]byte(key))
+
+			assert.Error(t, err)
+		})
+	}
+}
