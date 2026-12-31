@@ -23,8 +23,9 @@ const (
 	// The copy of the main configuration is read only by the service's own unbound-checkconf.
 	checkMode = 0o600
 
-	changeTimeout   = 90 * time.Second
-	recoveryTimeout = 30 * time.Second
+	changeTimeout = 90 * time.Second
+	// Room for systemd to restart Unbound and for one more reload, each as slow as a command may be.
+	recoveryTimeout = 90 * time.Second
 	pollInterval    = 100 * time.Millisecond
 
 	// Temporary files must not end in ".conf", which the include pattern matches.
@@ -56,18 +57,6 @@ func (e *RejectedError) Error() string {
 	}
 
 	return "unbound rejected the change: " + strings.Join(e.Output, "; ")
-}
-
-// RollbackError is a failed change that couldn't be undone. It doesn't unwrap, so it is never
-// taken for a change that Unbound rejected with the previous files in place.
-type RollbackError struct {
-	File   string
-	Change error
-	Err    error
-}
-
-func (e *RollbackError) Error() string {
-	return fmt.Sprintf("unbound: roll back %s after %q: %v", e.File, e.Change, e.Err)
 }
 
 // Manager owns the managed directory.
@@ -181,7 +170,8 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 	path := filepath.Join(m.dir, name)
 
 	if rollbackErr := m.rollback(ctx, name, previous, existed, zone); rollbackErr != nil {
-		return &RollbackError{File: path, Change: err, Err: rollbackErr}
+		// Not wrapped: this must not be taken for a rejected change, whose previous files are in use.
+		return fmt.Errorf("unbound: roll back %s after %s: %s", path, err.Error(), rollbackErr.Error())
 	}
 
 	return fmt.Errorf("unbound: rolled back %s: %w", path, err)

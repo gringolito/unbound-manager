@@ -20,8 +20,8 @@ info:
     ## Successful changes
 
     A successful response to a change means that it is saved and that Unbound is answering queries
-    with it. A change that fails leaves the settings as they were. Some server options are an
-    exception, described under *Server options*.
+    with it. A change that fails leaves the settings as they were. Some server options and stub zones
+    are exceptions, described under *Server options* and *Stub zones*.
 
     ## Which entries the API shows
 
@@ -76,7 +76,7 @@ info:
     | 409    | `already_exists`           | The file `file` already declares or overrides it.    |
     | 409    | `conflicting_change`       | Another change got in the way. Retry the request.    |
     | 422    | `change_rejected`          | Unbound rejected the change. See `unboundOutput`.    |
-    | 500    | `unreadable_configuration` | The file `file` can't be read as settings.           |
+    | 500    | `unreadable_configuration` | `file` isn't valid as settings, or Unbound can't read it. |
     | 500    | `internal_error`           | The service failed. Quote `requestId` when reporting.|
 
     ## Compatibility
@@ -113,8 +113,14 @@ tags:
       Zones whose queries go to specific servers.
 
       Creating, changing or deleting a zone drops the cached answers for its names, so later queries
-      follow the change. The rest of the cache is kept. An Unbound configured to serve expired
-      records may still answer with an old one for a while.
+      follow the change. The rest of the cache is kept.
+
+      A successful response doesn't always mean that queries follow the change:
+
+      - Unbound answers some names by itself, such as private reverse zones, `home.arpa` and names
+        under `test`. A stub zone for one of them has no effect unless that built-in answer is turned
+        off.
+      - An Unbound configured to serve expired records may still answer with an old one for a while.
 
 security:
   - bearerAuth: []
@@ -949,9 +955,7 @@ paths:
       summary: Create a stub zone
       description: >-
         Sends the queries for a zone to the given servers, on port 53. A local zone may have the same
-        name. Unbound doesn't query loopback addresses unless its configuration allows it. It also
-        answers some names by itself, such as private reverse zones, `home.arpa` and names under
-        `test`: a stub zone for one of them has no effect unless that built-in answer is turned off.
+        name. Unbound doesn't query loopback addresses unless its configuration allows it.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -1525,7 +1529,8 @@ components:
       type: string
       description: >-
         Path of a file on the resolver. With `already_exists`, the file that declares the entry or
-        overrides the option. With `unreadable_configuration`, the file that can't be read.
+        overrides the option. With `unreadable_configuration`, the file that isn't valid as settings
+        or that Unbound may not be able to read.
       pattern: ^/[^\r\n]*$
       not:
         pattern: '[\r\n]'

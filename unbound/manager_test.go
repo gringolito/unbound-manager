@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -363,7 +364,7 @@ func TestFileUnboundCannotReadStopsChanges(t *testing.T) {
 	t.Parallel()
 
 	f := setup(t, map[string]string{"lab.conf": labFile})
-	require.NoError(t, os.Chmod(filepath.Join(f.dir, "lab.conf"), 0o600))
+	require.NoError(t, os.Chmod(filepath.Join(f.dir, "lab.conf"), 0o640)) //nolint:gosec // the mode under test
 
 	err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 
@@ -424,6 +425,7 @@ func TestRollback(t *testing.T) {
 		control control
 		want    func(*testing.T, error)
 		reloads int
+		flushes int
 	}{
 		{
 			name:    "the reload fails",
@@ -435,6 +437,7 @@ func TestRollback(t *testing.T) {
 				assert.False(t, rejected.Stopped)
 			},
 			reloads: 2,
+			flushes: 1,
 		},
 		{
 			name:    "Unbound stops and comes back later",
@@ -444,8 +447,11 @@ func TestRollback(t *testing.T) {
 				require.ErrorAs(t, err, &rejected)
 				assert.Empty(t, rejected.Output)
 				assert.True(t, rejected.Stopped)
+				assert.Equal(t, down, rejected.Cause)
+				require.ErrorContains(t, err, "stub-zones.conf")
 			},
 			reloads: 2,
+			flushes: 1,
 		},
 		{
 			name:    "Unbound is too slow to answer",
@@ -457,12 +463,14 @@ func TestRollback(t *testing.T) {
 				assert.NotErrorAs(t, err, &rejected, "nothing says that Unbound stopped")
 			},
 			reloads: 2,
+			flushes: 1,
 		},
 		{
 			name:    "the flush fails",
 			control: control{flush: []error{assert.AnError}},
 			want:    func(t *testing.T, err error) { require.ErrorIs(t, err, assert.AnError) },
 			reloads: 2,
+			flushes: 2,
 		},
 	}
 
@@ -480,6 +488,7 @@ func TestRollback(t *testing.T) {
 					tt.want(t, err)
 					assert.Equal(t, files, f.contents(t))
 					assert.Equal(t, tt.reloads, f.control.reloads)
+					assert.Len(t, f.control.flushed, tt.flushes)
 				})
 			}
 		})
@@ -514,16 +523,90 @@ func TestFailedRollbackIsNotARejectedChange(t *testing.T) {
 
 				err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 
-				var (
-					failed   *unbound.RollbackError
-					rejected *unbound.RejectedError
-				)
+				var rejected *unbound.RejectedError
 
-				require.ErrorAs(t, err, &failed)
+				require.ErrorContains(t, err, "roll back "+filepath.Join(f.dir, "stub-zones.conf"))
 				assert.NotErrorAs(t, err, &rejected)
-				assert.Equal(t, filepath.Join(f.dir, "stub-zones.conf"), failed.File)
 				assert.Equal(t, tt.reloads, f.control.reloads)
 				assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
+			})
+		})
+	}
+}
+
+// afterReload replaces what Status does after the first reload.
+type afterReload struct {
+	control
+	status func(ctx context.Context, call int) error
+	calls  int
+}
+
+func (c *afterReload) Status(ctx context.Context) error {
+	if c.reloads == 0 {
+		return ctx.Err()
+	}
+
+	c.calls++
+
+	return c.status(ctx, c.calls)
+}
+
+func TestSlowRollback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		status func(ctx context.Context, call int) error
+		want   func(*testing.T, error)
+	}{
+		{
+			name: "the change runs out of time",
+			status: func(ctx context.Context, call int) error {
+				if call == 1 {
+					<-ctx.Done()
+				}
+
+				return ctx.Err()
+			},
+			want: func(t *testing.T, err error) { require.ErrorIs(t, err, context.DeadlineExceeded) },
+		},
+		{
+			name: "Unbound loads slowly after stopping",
+			status: func(ctx context.Context, call int) error {
+				if call == 1 {
+					return down
+				}
+
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(25 * time.Second):
+					return nil
+				}
+			},
+			want: func(t *testing.T, err error) {
+				var rejected *unbound.RejectedError
+				require.ErrorAs(t, err, &rejected)
+				assert.True(t, rejected.Stopped)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				main := filepath.Join(t.TempDir(), "unbound.conf")
+				require.NoError(t, os.WriteFile(main, []byte("include-toplevel: \""+dir+"/*.conf\"\n"), 0o600))
+
+				c := &afterReload{status: tt.status}
+				m, err := unbound.NewManager(dir, main, c, slog.New(slog.DiscardHandler))
+				require.NoError(t, err)
+
+				tt.want(t, m.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2")))
+				assert.Equal(t, 2, c.reloads, "the previous files were loaded again")
 			})
 		})
 	}

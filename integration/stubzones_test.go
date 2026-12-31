@@ -43,7 +43,8 @@ func TestStubZoneLifecycle(t *testing.T) {
 	e := setup(t)
 	startStub(t, firstStub, firstAnswer)
 	startStub(t, secondStub, secondAnswer)
-	e.startService()
+	// The default log level, which has to record changes.
+	e.startService(func(flags map[string]string) { delete(flags, "debug") })
 
 	// Leaves a cached failure that the new zone has to replace.
 	require.Empty(t, lookup(t, host))

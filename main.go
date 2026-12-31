@@ -22,9 +22,9 @@ import (
 const (
 	readTimeout = 30 * time.Second
 	// Longer than a change and its rollback can take, so their result still reaches the client.
-	writeTimeout    = 3 * time.Minute
+	writeTimeout    = 4 * time.Minute
 	idleTimeout     = 2 * time.Minute
-	shutdownTimeout = 2 * time.Minute
+	shutdownTimeout = 4 * time.Minute
 )
 
 type options struct {

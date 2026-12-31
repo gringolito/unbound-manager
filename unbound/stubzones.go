@@ -24,7 +24,8 @@ type ExistsError struct{ File string }
 
 func (e *ExistsError) Error() string { return "already declared in " + e.File }
 
-// UnreadableError is a managed file that can't be read as settings.
+// UnreadableError is a managed file that can't be read as settings, or that Unbound may not be able
+// to read.
 type UnreadableError struct {
 	File string
 	Err  error

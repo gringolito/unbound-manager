@@ -13,6 +13,8 @@ import (
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -454,9 +456,10 @@ func TestFailures(t *testing.T) {
 			log:  "error: two",
 		},
 		{
-			name: "stopped", err: &unbound.RejectedError{Stopped: true}, status: 422,
+			name: "stopped", status: 422,
+			err:  fmt.Errorf("rolled back /etc/unbound/m/x.conf: %w", &unbound.RejectedError{Stopped: true, Cause: errors.New("connection refused")}),
 			want: problem{Code: "change_rejected", Detail: "Unbound stopped after the reload. The previous files are back.", UnboundOutput: &[]string{}},
-			log:  "level=WARN",
+			log:  `error="rolled back /etc/unbound/m/x.conf: unbound stopped after the reload: connection refused"`,
 		},
 		{
 			name: "unreadable", err: &unbound.UnreadableError{File: "/etc/unbound/m/x.conf", Err: assert.AnError}, status: 500,
