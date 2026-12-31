@@ -1,0 +1,1890 @@
+openapi: 3.0.3
+info:
+  title: unbound-manager
+  version: 0.1.0
+  contact:
+    name: unbound-manager issues
+    url: https://github.com/gringolito/unbound-manager/issues
+  license:
+    name: MIT
+    url: https://github.com/gringolito/unbound-manager/blob/main/LICENSE
+  description: |-
+    Change specific settings of an Unbound resolver over HTTPS.
+
+    ## Successful changes
+
+    A successful response to a change means that it is saved and that Unbound is answering queries
+    with it. A change that fails leaves the settings as they were. Some server options are an
+    exception, described under *Server options*.
+
+    ## Which entries the API shows
+
+    The API reads and changes the entries that it manages, including edits made to them by hand on the
+    resolver. Entries declared elsewhere in Unbound's configuration aren't listed and can't be changed
+    or deleted. Creating one of them fails with `already_exists`, and the error says which file has it.
+    Server options differ: one that is declared elsewhere can still be set, unless that declaration
+    overrides the API's value.
+
+    ## Canonical forms
+
+    Requests accept several spellings of a value. Responses always use the canonical one, and two
+    spellings with the same canonical form identify the same entry. This applies to request bodies and
+    to paths alike.
+
+    - **Domain names** are lowercase, without a trailing dot: `Example.COM.` becomes `example.com`.
+      Internationalized names are written in their ASCII (`xn--`) form. The root zone isn't accepted.
+    - **IPv4 addresses** are four decimal numbers without leading zeros.
+    - **IPv6 addresses** follow [RFC 5952](https://www.rfc-editor.org/rfc/rfc5952): lowercase and
+      shortest form, such as `2001:db8::1`. IPv4-mapped addresses end in dotted form, such as
+      `::ffff:192.0.2.1`. Zone identifiers (`%eth0`) aren't accepted.
+    - **Networks** are an address and a prefix length, such as `10.0.0.0/8`, with the host bits set to
+      zero: `10.1.2.3/8` becomes `10.0.0.0/8`. An address without a prefix length is a single host, so
+      `192.0.2.1` becomes `192.0.2.1/32` and `2001:DB8::1` becomes `2001:db8::1/128`.
+    - **Sizes** are whole numbers of bytes. A size that Unbound's documentation writes as `4m` is
+      `4194304` (`k`, `m` and `g` are multiples of 1024).
+
+    ## Scopes
+
+    Every request carries a bearer token. Each operation needs one scope, given in its
+    `x-required-scope` field:
+
+    - `unbound:read` reads settings.
+    - `unbound:write` creates, changes and deletes them. It also allows reading.
+
+    ## Errors
+
+    Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457). Decide what to do from the
+    status and `code`; `title`, `detail` and other messages are for people and may be reworded.
+
+    | Status | `code`                     | Meaning                                              |
+    |--------|----------------------------|------------------------------------------------------|
+    | 400    | `invalid_input`            | The request isn't valid. `errors` says why.          |
+    | 401    | `unauthenticated`          | The token is missing or isn't valid.                 |
+    | 403    | `missing_scope`            | The token lacks the scope named in `scope`.          |
+    | 404    | `not_found`                | The entry doesn't exist.                             |
+    | 409    | `already_exists`           | The file `file` already declares or overrides it.    |
+    | 409    | `conflicting_change`       | Another change got in the way. Retry the request.    |
+    | 422    | `change_rejected`          | Unbound rejected the change. See `unboundOutput`.    |
+    | 500    | `unreadable_configuration` | The file `file` can't be read as settings.           |
+    | 500    | `internal_error`           | The service failed. Quote `requestId` when reporting.|
+
+    ## Compatibility
+
+    Responses may gain fields. Clients must ignore the ones they don't know. Requests with unknown
+    fields are rejected.
+
+servers:
+  - url: https://{server}/api/v1
+    variables:
+      server:
+        default: resolver.internal:8443
+        description: Host and port of the service.
+
+tags:
+  - name: Server options
+    description: |-
+      Settings of the resolver itself.
+
+      A successful response doesn't mean that Unbound already uses a new value of `do-tcp`,
+      `do-ip6` or `so-rcvbuf`, or a lower `num-threads`, and the same may be true of `do-ip4`,
+      `do-udp` and `so-sndbuf`. This version of the API doesn't define when such a change takes
+      effect.
+  - name: Access control rules
+    description: Which networks may query the resolver.
+  - name: Private addresses
+    description: Addresses that Unbound removes from the answers it gets.
+  - name: Local zones
+    description: How Unbound treats a name before asking any other server.
+  - name: Insecure domains
+    description: Domains resolved without DNSSEC validation.
+  - name: Stub zones
+    description: Zones whose queries go to specific servers.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /server-options:
+    get:
+      operationId: readServerOptions
+      tags: [Server options]
+      summary: Read the server options
+      description: >-
+        Returns the options that the API has set. An option that is missing from the response isn't
+        managed by the API: Unbound uses its default, or the value declared elsewhere in its
+        configuration.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The options set through the API. Empty when none is set.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerOptions'
+              examples:
+                someSet:
+                  value:
+                    num-threads: 4
+                    msg-cache-size: 67108864
+                    hide-version: true
+                noneSet:
+                  value: {}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    patch:
+      operationId: updateServerOptions
+      tags: [Server options]
+      summary: Set or remove server options
+      description: |-
+        Creates, changes and removes options in one change, following
+        [JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7386). A value sets the option, whether
+        or not the API already managed it. `null` removes it, so Unbound goes back to the value it
+        would have without the API. Options that aren't in the request keep their state. Removing an
+        option that the API doesn't manage succeeds and changes nothing.
+
+        If one option can't be applied, none is. Setting an option that a declaration elsewhere in
+        Unbound's configuration overrides fails with `already_exists`, which names the option in
+        `option` and the overriding file in `file`. When several options are overridden, the error
+        names one of them.
+
+        Changing a cache size or `num-threads` empties Unbound's cache.
+
+        A successful response doesn't mean that Unbound already uses a new value of every option.
+        See *Server options* for which ones.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: '#/components/schemas/ServerOptionsPatch'
+            examples:
+              setAndRemove:
+                value:
+                  msg-cache-size: 67108864
+                  prefetch: true
+                  cache-min-ttl: null
+      responses:
+        '200':
+          description: All the options the API manages after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerOptions'
+              examples:
+                changed:
+                  value:
+                    msg-cache-size: 67108864
+                    prefetch: true
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/OptionOverriddenOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deleteServerOptions
+      tags: [Server options]
+      summary: Remove every server option
+      description: >-
+        Removes all the options that the API manages, so Unbound goes back to the values it would
+        have without the API. Succeeds when none is set. To remove only some options, set them to
+        `null` with `PATCH`. What is said there about the cache, and under *Server options* about
+        when a change takes effect, holds here too.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The API no longer manages any option.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /access-control-rules:
+    get:
+      operationId: listAccessControlRules
+      tags: [Access control rules]
+      summary: List the access control rules
+      description: Returns the rules that the API manages, in no particular order.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The rules.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AccessControlRule'
+              examples:
+                rules:
+                  value:
+                    - network: 192.168.0.0/16
+                      action: allow
+                    - network: 2001:db8::/32
+                      action: refuse
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    post:
+      operationId: createAccessControlRule
+      tags: [Access control rules]
+      summary: Create an access control rule
+      description: Unbound applies the most specific rule that covers a client's address.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessControlRuleCreate'
+            examples:
+              rule:
+                value:
+                  network: 192.168.0.0/16
+                  action: allow
+      responses:
+        '201':
+          description: The rule was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessControlRule'
+              examples:
+                rule:
+                  value:
+                    network: 192.168.0.0/16
+                    action: allow
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /access-control-rules/{address}/{prefixLength}:
+    parameters:
+      - $ref: '#/components/parameters/AddressPath'
+      - $ref: '#/components/parameters/PrefixLengthPath'
+    get:
+      operationId: readAccessControlRule
+      tags: [Access control rules]
+      summary: Read an access control rule
+      description: >-
+        Returns the rule for exactly this network. The network is split in two path segments, so the
+        rule for `10.0.0.0/8` is at `/access-control-rules/10.0.0.0/8`.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The rule.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessControlRule'
+              examples:
+                rule:
+                  value:
+                    network: 192.168.0.0/16
+                    action: allow
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    put:
+      operationId: updateAccessControlRule
+      tags: [Access control rules]
+      summary: Change the action of an access control rule
+      description: To change the network, delete the rule and create another.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessControlRuleUpdate'
+            examples:
+              action:
+                value:
+                  action: refuse
+      responses:
+        '200':
+          description: The changed rule.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessControlRule'
+              examples:
+                rule:
+                  value:
+                    network: 192.168.0.0/16
+                    action: refuse
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deleteAccessControlRule
+      tags: [Access control rules]
+      summary: Delete an access control rule
+      description: Less specific rules then apply to the network.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The rule was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /private-addresses:
+    get:
+      operationId: listPrivateAddresses
+      tags: [Private addresses]
+      summary: List the private addresses
+      description: Returns the private addresses that the API manages, in no particular order.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The private addresses.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PrivateAddress'
+              examples:
+                addresses:
+                  value:
+                    - network: 10.0.0.0/8
+                    - network: fd00::/8
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    post:
+      operationId: createPrivateAddress
+      tags: [Private addresses]
+      summary: Create a private address
+      description: >-
+        Adds an address or network that Unbound removes from the answers it gets. This also applies
+        to the answers of stub zones.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrivateAddressInput'
+            examples:
+              network:
+                value:
+                  network: 10.0.0.0/8
+      responses:
+        '201':
+          description: The private address was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivateAddress'
+              examples:
+                network:
+                  value:
+                    network: 10.0.0.0/8
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /private-addresses/{address}/{prefixLength}:
+    parameters:
+      - $ref: '#/components/parameters/AddressPath'
+      - $ref: '#/components/parameters/PrefixLengthPath'
+    get:
+      operationId: readPrivateAddress
+      tags: [Private addresses]
+      summary: Read a private address
+      description: >-
+        Returns the entry for exactly this network. The network is split in two path segments, so
+        `10.0.0.0/8` is at `/private-addresses/10.0.0.0/8`. A single host has a prefix length of 32
+        (IPv4) or 128 (IPv6).
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The private address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivateAddress'
+              examples:
+                network:
+                  value:
+                    network: 10.0.0.0/8
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    put:
+      operationId: updatePrivateAddress
+      tags: [Private addresses]
+      summary: Replace a private address
+      description: >-
+        Replaces the entry with another network in one change. The entry is then found at the path of
+        the new network.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrivateAddressInput'
+            examples:
+              network:
+                value:
+                  network: 172.16.0.0/12
+      responses:
+        '200':
+          description: The new private address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivateAddress'
+              examples:
+                network:
+                  value:
+                    network: 172.16.0.0/12
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deletePrivateAddress
+      tags: [Private addresses]
+      summary: Delete a private address
+      description: Removes the entry, so Unbound keeps those addresses in answers again.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The private address was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /local-zones:
+    get:
+      operationId: listLocalZones
+      tags: [Local zones]
+      summary: List the local zones
+      description: Returns the local zones that the API manages, in no particular order.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The local zones.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LocalZone'
+              examples:
+                zones:
+                  value:
+                    - name: 168.192.in-addr.arpa
+                      type: nodefault
+                    - name: ads.example.net
+                      type: always_nxdomain
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    post:
+      operationId: createLocalZone
+      tags: [Local zones]
+      summary: Create a local zone
+      description: A stub zone may have the same name.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocalZoneCreate'
+            examples:
+              zone:
+                value:
+                  name: ads.example.net
+                  type: always_nxdomain
+      responses:
+        '201':
+          description: The local zone was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalZone'
+              examples:
+                zone:
+                  value:
+                    name: ads.example.net
+                    type: always_nxdomain
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /local-zones/{zoneName}:
+    parameters:
+      - $ref: '#/components/parameters/ZoneNamePath'
+    get:
+      operationId: readLocalZone
+      tags: [Local zones]
+      summary: Read a local zone
+      description: Returns the local zone with this name.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The local zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalZone'
+              examples:
+                zone:
+                  value:
+                    name: ads.example.net
+                    type: always_nxdomain
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    put:
+      operationId: updateLocalZone
+      tags: [Local zones]
+      summary: Change the type of a local zone
+      description: To change the name, delete the zone and create another.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocalZoneUpdate'
+            examples:
+              type:
+                value:
+                  type: refuse
+      responses:
+        '200':
+          description: The changed local zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalZone'
+              examples:
+                zone:
+                  value:
+                    name: ads.example.net
+                    type: refuse
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deleteLocalZone
+      tags: [Local zones]
+      summary: Delete a local zone
+      description: Removes the local zone.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The local zone was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /insecure-domains:
+    get:
+      operationId: listInsecureDomains
+      tags: [Insecure domains]
+      summary: List the insecure domains
+      description: Returns the insecure domains that the API manages, in no particular order.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The insecure domains.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InsecureDomain'
+              examples:
+                domains:
+                  value:
+                    - name: corp.example.net
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    post:
+      operationId: createInsecureDomain
+      tags: [Insecure domains]
+      summary: Create an insecure domain
+      description: Exempts a domain and the names under it from DNSSEC validation.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InsecureDomainInput'
+            examples:
+              domain:
+                value:
+                  name: corp.example.net
+      responses:
+        '201':
+          description: The insecure domain was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsecureDomain'
+              examples:
+                domain:
+                  value:
+                    name: corp.example.net
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /insecure-domains/{domainName}:
+    parameters:
+      - $ref: '#/components/parameters/DomainNamePath'
+    get:
+      operationId: readInsecureDomain
+      tags: [Insecure domains]
+      summary: Read an insecure domain
+      description: Returns the entry for this domain.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The insecure domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsecureDomain'
+              examples:
+                domain:
+                  value:
+                    name: corp.example.net
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    put:
+      operationId: updateInsecureDomain
+      tags: [Insecure domains]
+      summary: Replace an insecure domain
+      description: >-
+        Replaces the entry with another domain in one change. The entry is then found at the path of
+        the new name.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InsecureDomainInput'
+            examples:
+              domain:
+                value:
+                  name: lab.example.net
+      responses:
+        '200':
+          description: The new insecure domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsecureDomain'
+              examples:
+                domain:
+                  value:
+                    name: lab.example.net
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deleteInsecureDomain
+      tags: [Insecure domains]
+      summary: Delete an insecure domain
+      description: Removes the exemption, so the domain is validated again.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The insecure domain was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /stub-zones:
+    get:
+      operationId: listStubZones
+      tags: [Stub zones]
+      summary: List the stub zones
+      description: Returns the stub zones that the API manages, in no particular order.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The stub zones.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StubZone'
+              examples:
+                zones:
+                  value:
+                    - name: corp.example.net
+                      addresses: [192.0.2.53, 2001:db8::53]
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    post:
+      operationId: createStubZone
+      tags: [Stub zones]
+      summary: Create a stub zone
+      description: >-
+        Sends the queries for a zone to the given servers, on port 53. A local zone may have the same
+        name. Unbound doesn't query loopback addresses unless its configuration allows it.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StubZoneCreate'
+            examples:
+              zone:
+                value:
+                  name: corp.example.net
+                  addresses: [192.0.2.53, 2001:db8::53]
+      responses:
+        '201':
+          description: The stub zone was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StubZone'
+              examples:
+                zone:
+                  value:
+                    name: corp.example.net
+                    addresses: [192.0.2.53, 2001:db8::53]
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+  /stub-zones/{zoneName}:
+    parameters:
+      - $ref: '#/components/parameters/ZoneNamePath'
+    get:
+      operationId: readStubZone
+      tags: [Stub zones]
+      summary: Read a stub zone
+      description: Returns the stub zone with this name.
+      x-required-scope: unbound:read
+      responses:
+        '200':
+          description: The stub zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StubZone'
+              examples:
+                zone:
+                  value:
+                    name: corp.example.net
+                    addresses: [192.0.2.53, 2001:db8::53]
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingReadScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ReadFailure'
+    put:
+      operationId: updateStubZone
+      tags: [Stub zones]
+      summary: Change the servers of a stub zone
+      description: To change the name, delete the zone and create another.
+      x-required-scope: unbound:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StubZoneUpdate'
+            examples:
+              addresses:
+                value:
+                  addresses: [192.0.2.54]
+      responses:
+        '200':
+          description: The changed stub zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StubZone'
+              examples:
+                zone:
+                  value:
+                    name: corp.example.net
+                    addresses: [192.0.2.54]
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+    delete:
+      operationId: deleteStubZone
+      tags: [Stub zones]
+      summary: Delete a stub zone
+      description: Removes the stub zone, so its names are resolved like any other.
+      x-required-scope: unbound:write
+      responses:
+        '204':
+          description: The stub zone was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/MissingWriteScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ConflictingChange'
+        '422':
+          $ref: '#/components/responses/ChangeRejected'
+        '500':
+          $ref: '#/components/responses/ChangeFailure'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        A token carrying the scopes `unbound:read`, `unbound:write` or both. The service doesn't
+        issue tokens.
+
+  parameters:
+    ZoneNamePath:
+      name: zoneName
+      in: path
+      required: true
+      description: Name of the zone, in any accepted spelling.
+      schema:
+        $ref: '#/components/schemas/DomainNameInput'
+      example: corp.example.net
+    DomainNamePath:
+      name: domainName
+      in: path
+      required: true
+      description: The domain, in any accepted spelling.
+      schema:
+        $ref: '#/components/schemas/DomainNameInput'
+      example: corp.example.net
+    AddressPath:
+      name: address
+      in: path
+      required: true
+      description: The address part of the network, in any accepted spelling.
+      schema:
+        $ref: '#/components/schemas/IPAddressInput'
+      example: 10.0.0.0
+    PrefixLengthPath:
+      name: prefixLength
+      in: path
+      required: true
+      description: The prefix length of the network. At most 32 for IPv4 and 128 for IPv6.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 128
+      example: 8
+
+  headers:
+    Location:
+      description: Path of the created entry, in canonical form.
+      schema:
+        type: string
+        pattern: ^/api/v1/[a-z0-9_./:-]+$
+        not:
+          pattern: '[\r\n]'
+        example: /api/v1/stub-zones/corp.example.net
+
+  schemas:
+    DomainNameInput:
+      type: string
+      description: >-
+        A domain name. Labels of letters, digits, hyphens and underscores, separated by dots, that
+        don't start or end with a hyphen. A trailing dot is optional.
+      maxLength: 254
+      pattern: ^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)*[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.?$
+      not:
+        pattern: '[\r\n]'
+      example: Corp.Example.NET.
+    DomainName:
+      type: string
+      description: A domain name in canonical form, lowercase and without a trailing dot.
+      maxLength: 253
+      pattern: ^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$
+      not:
+        pattern: '[\r\n]'
+      example: corp.example.net
+    IPAddressInput:
+      type: string
+      description: >-
+        An IPv4 or IPv6 address. The pattern is a first check only: the value must also parse as an
+        address.
+      maxLength: 45
+      pattern: ^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])|(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{0,4}|(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])))$
+      not:
+        pattern: '[\r\n]'
+      example: 2001:DB8:0:0::53
+    IPAddress:
+      type: string
+      description: An IPv4 or IPv6 address in canonical form.
+      maxLength: 45
+      pattern: ^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])|(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{0,4}|(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])))$
+      not:
+        pattern: '[\r\n]'
+      example: 2001:db8::53
+    NetworkInput:
+      type: string
+      description: >-
+        An IPv4 or IPv6 network, as an address and a prefix length. Without a prefix length it is a
+        single host. The pattern is a first check only: the address must also parse.
+      maxLength: 49
+      pattern: ^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:/(?:3[0-2]|[12]?[0-9]))?|(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{0,4}|(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))(?:/(?:12[0-8]|1[01][0-9]|[1-9]?[0-9]))?)$
+      not:
+        pattern: '[\r\n]'
+      example: 10.1.2.3/8
+    Network:
+      type: string
+      description: A network in canonical form, always with a prefix length and with no host bits set.
+      maxLength: 49
+      pattern: ^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(?:3[0-2]|[12]?[0-9])|(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{0,4}|(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))/(?:12[0-8]|1[01][0-9]|[1-9]?[0-9]))$
+      not:
+        pattern: '[\r\n]'
+      example: 10.0.0.0/8
+
+    AccessControlAction:
+      type: string
+      description: >-
+        What Unbound does with the queries of a client, as defined for `access-control` in
+        `unbound.conf`.
+      enum:
+        - deny
+        - refuse
+        - deny_non_local
+        - refuse_non_local
+        - allow
+        - allow_setrd
+        - allow_snoop
+        - allow_cookie
+      example: allow
+    AccessControlRule:
+      type: object
+      required: [network, action]
+      properties:
+        network:
+          $ref: '#/components/schemas/Network'
+        action:
+          $ref: '#/components/schemas/AccessControlAction'
+    AccessControlRuleCreate:
+      type: object
+      additionalProperties: false
+      required: [network, action]
+      properties:
+        network:
+          $ref: '#/components/schemas/NetworkInput'
+        action:
+          $ref: '#/components/schemas/AccessControlAction'
+    AccessControlRuleUpdate:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          $ref: '#/components/schemas/AccessControlAction'
+
+    PrivateAddress:
+      type: object
+      required: [network]
+      properties:
+        network:
+          $ref: '#/components/schemas/Network'
+    PrivateAddressInput:
+      type: object
+      additionalProperties: false
+      required: [network]
+      properties:
+        network:
+          $ref: '#/components/schemas/NetworkInput'
+
+    LocalZoneType:
+      type: string
+      description: >-
+        How Unbound answers for the zone, as defined for `local-zone` in `unbound.conf`. An older
+        Unbound may reject some types with `change_rejected`.
+      enum:
+        - static
+        - deny
+        - refuse
+        - redirect
+        - transparent
+        - typetransparent
+        - nodefault
+        - inform
+        - inform_deny
+        - inform_redirect
+        - always_transparent
+        - block_a
+        - always_refuse
+        - always_nxdomain
+        - always_nodata
+        - always_deny
+        - always_null
+      example: static
+    LocalZone:
+      type: object
+      required: [name, type]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainName'
+        type:
+          $ref: '#/components/schemas/LocalZoneType'
+    LocalZoneCreate:
+      type: object
+      additionalProperties: false
+      required: [name, type]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainNameInput'
+        type:
+          $ref: '#/components/schemas/LocalZoneType'
+    LocalZoneUpdate:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type:
+          $ref: '#/components/schemas/LocalZoneType'
+
+    InsecureDomain:
+      type: object
+      required: [name]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainName'
+    InsecureDomainInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainNameInput'
+
+    StubZone:
+      type: object
+      required: [name, addresses]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainName'
+        addresses:
+          type: array
+          description: Addresses of the servers for the zone, in the order they were sent.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/IPAddress'
+    StubZoneAddressesInput:
+      type: array
+      description: >-
+        Addresses of the servers for the zone. Two spellings of the same address are rejected as a
+        repetition.
+      minItems: 1
+      uniqueItems: true
+      items:
+        $ref: '#/components/schemas/IPAddressInput'
+    StubZoneCreate:
+      type: object
+      additionalProperties: false
+      required: [name, addresses]
+      properties:
+        name:
+          $ref: '#/components/schemas/DomainNameInput'
+        addresses:
+          $ref: '#/components/schemas/StubZoneAddressesInput'
+    StubZoneUpdate:
+      type: object
+      additionalProperties: false
+      required: [addresses]
+      properties:
+        addresses:
+          $ref: '#/components/schemas/StubZoneAddressesInput'
+
+    ServerOptions:
+      type: object
+      description: >-
+        Server options, named as in `unbound.conf`, where each one is documented. Only the options
+        that the API manages are present.
+      properties:
+        do-ip4:
+          type: boolean
+          description: Answer and send queries over IPv4.
+        do-ip6:
+          type: boolean
+          description: Answer and send queries over IPv6.
+        do-udp:
+          type: boolean
+          description: Answer and send queries over UDP.
+        do-tcp:
+          type: boolean
+          description: Answer and send queries over TCP.
+        prefer-ip4:
+          type: boolean
+          description: Prefer IPv4 for queries to other servers.
+        prefer-ip6:
+          type: boolean
+          description: Prefer IPv6 for queries to other servers.
+        num-threads:
+          type: integer
+          description: Number of threads that serve clients.
+          minimum: 1
+          maximum: 256
+        so-rcvbuf:
+          type: integer
+          description: Socket receive buffer, in bytes. `0` uses the system's default.
+          minimum: 0
+          maximum: 1073741824
+        so-sndbuf:
+          type: integer
+          description: Socket send buffer, in bytes. `0` uses the system's default.
+          minimum: 0
+          maximum: 1073741824
+        msg-cache-size:
+          type: integer
+          format: int64
+          description: Size of the message cache, in bytes.
+          minimum: 0
+          maximum: 68719476736
+        rrset-cache-size:
+          type: integer
+          format: int64
+          description: Size of the record set cache, in bytes.
+          minimum: 0
+          maximum: 68719476736
+        cache-min-ttl:
+          type: integer
+          description: Shortest time an answer stays in the cache, in seconds.
+          minimum: 0
+          maximum: 86400
+        cache-max-ttl:
+          type: integer
+          description: Longest time an answer stays in the cache, in seconds.
+          minimum: 0
+          maximum: 31536000
+        prefetch:
+          type: boolean
+          description: Refresh popular cached answers before they expire.
+        prefetch-key:
+          type: boolean
+          description: Fetch DNSSEC keys earlier during validation.
+        hide-identity:
+          type: boolean
+          description: Refuse queries for the server's identity.
+        hide-version:
+          type: boolean
+          description: Refuse queries for the server's version.
+        verbosity:
+          type: integer
+          description: How much Unbound logs, from `0` (errors only) to `5`.
+          minimum: 0
+          maximum: 5
+    ServerOptionsPatch:
+      type: object
+      description: >-
+        The server options to change. A value sets an option and `null` removes it. Each one means
+        the same as in `ServerOptions`.
+      additionalProperties: false
+      properties:
+        do-ip4:
+          type: boolean
+          nullable: true
+        do-ip6:
+          type: boolean
+          nullable: true
+        do-udp:
+          type: boolean
+          nullable: true
+        do-tcp:
+          type: boolean
+          nullable: true
+        prefer-ip4:
+          type: boolean
+          nullable: true
+        prefer-ip6:
+          type: boolean
+          nullable: true
+        num-threads:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 256
+        so-rcvbuf:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 1073741824
+        so-sndbuf:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 1073741824
+        msg-cache-size:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          maximum: 68719476736
+        rrset-cache-size:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          maximum: 68719476736
+        cache-min-ttl:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 86400
+        cache-max-ttl:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 31536000
+        prefetch:
+          type: boolean
+          nullable: true
+        prefetch-key:
+          type: boolean
+          nullable: true
+        hide-identity:
+          type: boolean
+          nullable: true
+        hide-version:
+          type: boolean
+          nullable: true
+        verbosity:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 5
+
+    Text:
+      type: string
+      description: A line of text for people.
+      pattern: ^[^\r\n]*$
+      not:
+        pattern: '[\r\n]'
+      example: The entry doesn't exist.
+    FilePath:
+      type: string
+      description: >-
+        Path of a file on the resolver. With `already_exists`, the file that declares the entry or
+        overrides the option. With `unreadable_configuration`, the file that can't be read.
+      pattern: ^/[^\r\n]*$
+      not:
+        pattern: '[\r\n]'
+      example: /etc/unbound/unbound.conf.d/corp.conf
+    ServerOptionName:
+      type: string
+      description: A server option, as named in `ServerOptions`.
+      enum:
+        - do-ip4
+        - do-ip6
+        - do-udp
+        - do-tcp
+        - prefer-ip4
+        - prefer-ip6
+        - num-threads
+        - so-rcvbuf
+        - so-sndbuf
+        - msg-cache-size
+        - rrset-cache-size
+        - cache-min-ttl
+        - cache-max-ttl
+        - prefetch
+        - prefetch-key
+        - hide-identity
+        - hide-version
+        - verbosity
+      example: num-threads
+    ErrorCode:
+      type: string
+      description: What went wrong.
+      enum:
+        - invalid_input
+        - unauthenticated
+        - missing_scope
+        - not_found
+        - already_exists
+        - conflicting_change
+        - change_rejected
+        - unreadable_configuration
+        - internal_error
+      example: not_found
+    Problem:
+      type: object
+      required: [status, title, detail, code, requestId]
+      properties:
+        status:
+          type: integer
+          description: The HTTP status.
+          minimum: 400
+          maximum: 599
+        title:
+          $ref: '#/components/schemas/Text'
+        detail:
+          $ref: '#/components/schemas/Text'
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        requestId:
+          type: string
+          description: Identifies the request in the service's logs.
+          pattern: ^[A-Za-z0-9._-]{1,128}$
+          not:
+            pattern: '[\r\n]'
+          example: 4f9c2a7e0b1d
+        errors:
+          type: array
+          description: With `invalid_input`, every problem found in the request.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/InputError'
+        scope:
+          type: string
+          description: With `missing_scope`, the scope the operation needs.
+          enum: [unbound:read, unbound:write]
+        file:
+          $ref: '#/components/schemas/FilePath'
+        option:
+          $ref: '#/components/schemas/ServerOptionName'
+        unboundOutput:
+          type: array
+          description: >-
+            With `change_rejected`, Unbound's own message, one line per item. Empty when Unbound gave
+            none, as when it stopped answering after the change.
+          items:
+            $ref: '#/components/schemas/Text'
+    InvalidInputProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [errors]
+          properties:
+            code:
+              type: string
+              enum: [invalid_input]
+    UnauthenticatedProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [unauthenticated]
+    NotFoundProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [not_found]
+    ChangeRejectedProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [unboundOutput]
+          properties:
+            code:
+              type: string
+              enum: [change_rejected]
+    MissingScopeProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [scope]
+          properties:
+            code:
+              type: string
+              enum: [missing_scope]
+    AlreadyExistsProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [file]
+          properties:
+            code:
+              type: string
+              enum: [already_exists]
+    OptionOverriddenProblem:
+      allOf:
+        - $ref: '#/components/schemas/AlreadyExistsProblem'
+        - type: object
+          required: [option]
+    ConflictingChangeProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [conflicting_change]
+    UnreadableConfigurationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [file]
+          properties:
+            code:
+              type: string
+              enum: [unreadable_configuration]
+    InternalErrorProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [internal_error]
+    InputError:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+          description: >-
+            Where the problem is: a path parameter's name, or a JSON Pointer into the request body.
+            Empty for the body as a whole.
+          pattern: ^[^\r\n]*$
+          not:
+            pattern: '[\r\n]'
+          example: /addresses/0
+        message:
+          $ref: '#/components/schemas/Text'
+
+  responses:
+    InvalidInput:
+      description: The request isn't valid.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/InvalidInputProblem'
+          examples:
+            invalid_input:
+              value:
+                status: 400
+                title: Bad Request
+                detail: The request has invalid values.
+                code: invalid_input
+                requestId: 4f9c2a7e0b1d
+                errors:
+                  - field: /addresses/0
+                    message: Not an IP address.
+    Unauthenticated:
+      description: The token is missing, expired or wrongly signed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/UnauthenticatedProblem'
+          examples:
+            unauthenticated:
+              value:
+                status: 401
+                title: Unauthorized
+                detail: The bearer token is missing or isn't valid.
+                code: unauthenticated
+                requestId: 4f9c2a7e0b1d
+    MissingReadScope:
+      description: The token can't read.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/MissingScopeProblem'
+          examples:
+            missing_scope:
+              value:
+                status: 403
+                title: Forbidden
+                detail: The token lacks the scope unbound:read.
+                code: missing_scope
+                requestId: 4f9c2a7e0b1d
+                scope: unbound:read
+    MissingWriteScope:
+      description: The token can't make changes.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/MissingScopeProblem'
+          examples:
+            missing_scope:
+              value:
+                status: 403
+                title: Forbidden
+                detail: The token lacks the scope unbound:write.
+                code: missing_scope
+                requestId: 4f9c2a7e0b1d
+                scope: unbound:write
+    NotFound:
+      description: The API manages no entry with this identifier.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/NotFoundProblem'
+          examples:
+            not_found:
+              value:
+                status: 404
+                title: Not Found
+                detail: The entry doesn't exist.
+                code: not_found
+                requestId: 4f9c2a7e0b1d
+    AlreadyExistsOrConflictingChange:
+      description: The entry is already declared, or another change got in the way.
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/AlreadyExistsProblem'
+              - $ref: '#/components/schemas/ConflictingChangeProblem'
+          examples:
+            already_exists:
+              value:
+                status: 409
+                title: Conflict
+                detail: The entry is already declared.
+                code: already_exists
+                requestId: 4f9c2a7e0b1d
+                file: /etc/unbound/unbound.conf.d/corp.conf
+            conflicting_change:
+              value:
+                status: 409
+                title: Conflict
+                detail: Another change got in the way. Retry the request.
+                code: conflicting_change
+                requestId: 4f9c2a7e0b1d
+    OptionOverriddenOrConflictingChange:
+      description: A declaration elsewhere overrides an option, or another change got in the way.
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/OptionOverriddenProblem'
+              - $ref: '#/components/schemas/ConflictingChangeProblem'
+          examples:
+            already_exists:
+              value:
+                status: 409
+                title: Conflict
+                detail: A declaration elsewhere overrides the option.
+                code: already_exists
+                requestId: 4f9c2a7e0b1d
+                file: /etc/unbound/unbound.conf.d/tuning.conf
+                option: num-threads
+            conflicting_change:
+              value:
+                status: 409
+                title: Conflict
+                detail: Another change got in the way. Retry the request.
+                code: conflicting_change
+                requestId: 4f9c2a7e0b1d
+    ConflictingChange:
+      description: Another change got in the way.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ConflictingChangeProblem'
+          examples:
+            conflicting_change:
+              value:
+                status: 409
+                title: Conflict
+                detail: Another change got in the way. Retry the request.
+                code: conflicting_change
+                requestId: 4f9c2a7e0b1d
+    ChangeRejected:
+      description: Unbound rejected the change. The settings are as they were.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ChangeRejectedProblem'
+          examples:
+            change_rejected:
+              value:
+                status: 422
+                title: Unprocessable Content
+                detail: Unbound rejected the change.
+                code: change_rejected
+                requestId: 4f9c2a7e0b1d
+                unboundOutput:
+                  - '/etc/unbound/unbound.conf:12: error: bad local-zone type'
+    ReadFailure:
+      description: The settings couldn't be read.
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/UnreadableConfigurationProblem'
+              - $ref: '#/components/schemas/InternalErrorProblem'
+          examples:
+            unreadable_configuration:
+              $ref: '#/components/examples/UnreadableConfiguration'
+            internal_error:
+              $ref: '#/components/examples/InternalError'
+    ChangeFailure:
+      description: The service failed to make the change.
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/UnreadableConfigurationProblem'
+              - $ref: '#/components/schemas/InternalErrorProblem'
+          examples:
+            unreadable_configuration:
+              $ref: '#/components/examples/UnreadableConfiguration'
+            internal_error:
+              $ref: '#/components/examples/InternalError'
+
+  examples:
+    UnreadableConfiguration:
+      value:
+        status: 500
+        title: Internal Server Error
+        detail: A configuration file can't be read.
+        code: unreadable_configuration
+        requestId: 4f9c2a7e0b1d
+        file: /etc/unbound/unbound-manager.d/stub-zones.conf
+    InternalError:
+      value:
+        status: 500
+        title: Internal Server Error
+        detail: The service failed to handle the request.
+        code: internal_error
+        requestId: 4f9c2a7e0b1d

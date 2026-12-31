@@ -1,0 +1,159 @@
+extends: [[spectral:oas, recommended]]
+
+rules:
+  string-constrained:
+    description: >-
+      Every string needs an enum, or an anchored pattern together with `not: {pattern: '[\r\n]'}`,
+      because `$` matches before a final line break in some regex engines.
+    message: A string needs an enum, or an anchored pattern and a `not` that rejects line breaks.
+    severity: error
+    given: $..[?(@ && @.type === 'string' && !@.enum)]
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [pattern, not]
+          properties:
+            pattern:
+              pattern: ^\^.*\$$
+            not:
+              const:
+                pattern: '[\r\n]'
+
+  schema-typed:
+    description: An untyped schema would accept any string, unchecked.
+    message: A schema needs a type, a $ref or a combination of schemas.
+    severity: error
+    given:
+      - $..schema
+      - $..schemas[*]
+      - $..properties[*]
+      - $..items
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          anyOf:
+            - required: [type]
+            - required: [allOf]
+            - required: [oneOf]
+            - required: [anyOf]
+
+  enum-single-line:
+    message: An accepted value can't contain a line break.
+    severity: error
+    given: $..enum[*]
+    then:
+      function: pattern
+      functionOptions:
+        notMatch: '[\r\n]'
+
+  closed-request-body:
+    message: A request body rejects unknown fields with `additionalProperties: false`.
+    severity: error
+    given: $.paths[*][*].requestBody.content[*].schema
+    then:
+      field: additionalProperties
+      function: schema
+      functionOptions:
+        schema:
+          const: false
+
+  authentication:
+    message: Every operation is authenticated by the document's global security.
+    severity: error
+    given: $
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          required: [security]
+          properties:
+            security:
+              const: [bearerAuth: []]
+            paths:
+              additionalProperties:
+                additionalProperties:
+                  not:
+                    type: object
+                    required: [security]
+
+  read-scope:
+    message: A read declares `x-required-scope: unbound:read`.
+    severity: error
+    given: $.paths[*].get
+    then:
+      field: x-required-scope
+      function: schema
+      functionOptions:
+        schema:
+          const: unbound:read
+
+  write-scope:
+    message: A change declares `x-required-scope: unbound:write`.
+    severity: error
+    given: $.paths[*][post,put,patch,delete]
+    then:
+      field: x-required-scope
+      function: schema
+      functionOptions:
+        schema:
+          const: unbound:write
+
+  operation-errors:
+    message: Every operation can return 401, 403 and 500.
+    severity: error
+    given: $.paths[*][get,put,post,patch,delete]
+    then:
+      field: responses
+      function: schema
+      functionOptions:
+        schema:
+          required: ['401', '403', '500']
+
+  change-errors:
+    message: A change can also return 409 and 422.
+    severity: error
+    given: $.paths[*][post,put,patch,delete]
+    then:
+      field: responses
+      function: schema
+      functionOptions:
+        schema:
+          required: ['409', '422']
+
+  entry-errors:
+    message: An operation on one entry can also return 400 and 404.
+    severity: error
+    given: $.paths[?(@property.indexOf('{') !== -1)][get,put,delete]
+    then:
+      field: responses
+      function: schema
+      functionOptions:
+        schema:
+          required: ['400', '404']
+
+  error-example:
+    message: Every error is a problem with at least one example.
+    severity: error
+    given: $.paths[*][*].responses[?(@property >= '400')]
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [content]
+          properties:
+            content:
+              type: object
+              required: [application/problem+json]
+              properties:
+                application/problem+json:
+                  type: object
+                  required: [examples]
+                  properties:
+                    examples:
+                      type: object
+                      minProperties: 1

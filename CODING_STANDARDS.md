@@ -349,8 +349,9 @@ Code below that returns it. Logging and returning the same error records one fai
 The boundary logs each failed request with its `request_id`, operation, status and token subject: a
 5xx at Error with the full text of the error, a 4xx at Warn with the problem detail. A 4xx answers
 its problem detail, so its message is written for the client. A 5xx answers only a generic detail
-and the `request_id`. A change that Unbound rejected is the exception: its response carries
-Unbound's own message, because the client can't read Unbound's log.
+and the `request_id`. There are two exceptions, because the client can't look at the resolver: a
+change that Unbound rejected also carries Unbound's own message, and a configuration file that
+can't be read is named in the response.
 
 ### Log levels match what a reader does with the entry
 
