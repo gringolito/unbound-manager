@@ -117,6 +117,8 @@ func TestParseAddress(t *testing.T) {
 		{name: "IPv4", input: "192.0.2.53", want: "192.0.2.53"},
 		{name: "IPv6 long form", input: "2001:DB8:0:0::53", want: "2001:db8::53"},
 		{name: "IPv4-mapped", input: "::FFFF:C000:201", want: "::ffff:192.0.2.1"},
+		{name: "one group shortened at the start", input: "::2:3:4:5:6:7:8", want: "0:2:3:4:5:6:7:8"},
+		{name: "one group shortened at the end", input: "1:2:3:4:5:6:7::", want: "1:2:3:4:5:6:7:0"},
 		{name: "leading zero", input: "192.0.2.053", wantErr: true},
 		{name: "zone identifier", input: "fe80::1%eth0", wantErr: true},
 		{name: "zone with a line break", input: "fe80::1%x\nserver:", wantErr: true},
