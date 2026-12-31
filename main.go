@@ -31,7 +31,7 @@ type options struct {
 	listen, tlsCert, tlsKey, tokenKey string
 	configDir, unboundConfig          string
 	control, checkconf                string
-	level                             slog.Level
+	debug                             bool
 }
 
 func main() {
@@ -45,10 +45,16 @@ func main() {
 	flag.StringVar(&o.unboundConfig, "unbound-config", "/etc/unbound/unbound.conf", "Unbound's main configuration file")
 	flag.StringVar(&o.control, "unbound-control", "unbound-control", "path of unbound-control")
 	flag.StringVar(&o.checkconf, "unbound-checkconf", "unbound-checkconf", "path of unbound-checkconf")
-	flag.TextVar(&o.level, "log-level", slog.LevelInfo, "debug, info, warn or error")
+	flag.BoolVar(&o.debug, "debug", false, "also log reads and other detail")
 	flag.Parse()
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: o.level}))
+	// Changes are logged at Info, so no setting hides them.
+	level := slog.LevelInfo
+	if o.debug {
+		level = slog.LevelDebug
+	}
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
 	if err := run(o, log); err != nil {
 		log.Error("unbound-manager stopped", "error", err)

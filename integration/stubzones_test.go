@@ -169,6 +169,7 @@ func TestChangeThatStopsUnbound(t *testing.T) {
 	assert.Regexp(t, regexp.QuoteMeta(`"detail":"Unbound stopped after the reload. The previous files are back."`), body)
 	assert.Contains(t, body, `"unboundOutput":[]`)
 	assert.Positive(t, e.unbound.restartCount(), "Unbound exited")
+	assert.LessOrEqual(t, e.unbound.restartCount(), 2, "systemd gives up after five starts in ten seconds")
 	assert.Contains(t, e.unbound.log.String(), "cannot open include file")
 	assert.Equal(t, previous, readFile(t, zonesFile))
 	assert.Equal(t, []string{"stub-zones.conf"}, managedFiles(t))

@@ -53,10 +53,10 @@ func (h *handler) readStubZone(_ http.ResponseWriter, r *http.Request) (response
 
 	zone, err := h.zones.FindStubZone(name)
 	if err != nil {
-		return response{}, err
+		return response{entry: name.String()}, err
 	}
 
-	return response{status: http.StatusOK, body: toStubZone(zone)}, nil
+	return response{status: http.StatusOK, body: toStubZone(zone), entry: name.String()}, nil
 }
 
 func (h *handler) createStubZone(w http.ResponseWriter, r *http.Request) (response, error) {
@@ -72,11 +72,11 @@ func (h *handler) createStubZone(w http.ResponseWriter, r *http.Request) (respon
 	}
 
 	if invalid != nil {
-		return response{}, invalid
+		return response{entry: zone.Name.String()}, invalid
 	}
 
 	if err := h.zones.CreateStubZone(r.Context(), zone); err != nil {
-		return response{}, err
+		return response{entry: zone.Name.String()}, err
 	}
 
 	return response{
@@ -101,11 +101,11 @@ func (h *handler) updateStubZone(w http.ResponseWriter, r *http.Request) (respon
 	}
 
 	if invalid != nil {
-		return response{}, invalid
+		return response{entry: zone.Name.String()}, invalid
 	}
 
 	if err := h.zones.UpdateStubZone(r.Context(), zone); err != nil {
-		return response{}, err
+		return response{entry: zone.Name.String()}, err
 	}
 
 	return response{status: http.StatusOK, body: toStubZone(zone), entry: zone.Name.String()}, nil
@@ -120,7 +120,7 @@ func (h *handler) deleteStubZone(_ http.ResponseWriter, r *http.Request) (respon
 	}
 
 	if err := h.zones.DeleteStubZone(r.Context(), name); err != nil {
-		return response{}, err
+		return response{entry: name.String()}, err
 	}
 
 	return response{status: http.StatusNoContent, entry: name.String()}, nil

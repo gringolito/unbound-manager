@@ -1,11 +1,14 @@
 package unbound_test
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -22,6 +25,8 @@ type control struct {
 	check, status, reload, flush []error
 	flushed                      []string
 	checked                      []string
+	checkedPaths                 []string
+	reloads                      int
 }
 
 func next(results *[]error) error {
@@ -35,7 +40,14 @@ func next(results *[]error) error {
 	return err
 }
 
-func (c *control) Check(_ context.Context, path string) error {
+// Every method fails on a finished context, as running a command would.
+func (c *control) Check(ctx context.Context, path string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	c.checkedPaths = append(c.checkedPaths, path)
+
 	data, err := os.ReadFile(path) //nolint:gosec // the manager's own temporary file
 	if err != nil {
 		return err
@@ -46,11 +58,22 @@ func (c *control) Check(_ context.Context, path string) error {
 	return next(&c.check)
 }
 
-func (c *control) Status(context.Context) error { return next(&c.status) }
-func (c *control) Reload(context.Context) error { return next(&c.reload) }
+func (c *control) Status(ctx context.Context) error {
+	return cmp.Or(ctx.Err(), next(&c.status))
+}
 
-func (c *control) Flush(_ context.Context, zone conf.Name) error {
+func (c *control) Reload(ctx context.Context) error {
+	c.reloads++
+	return cmp.Or(ctx.Err(), next(&c.reload))
+}
+
+func (c *control) Flush(ctx context.Context, zone conf.Name) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	c.flushed = append(c.flushed, zone.String())
+
 	return next(&c.flush)
 }
 
@@ -73,7 +96,9 @@ func setup(t *testing.T, files map[string]string) fixture {
 	require.NoError(t, os.WriteFile(main, []byte("include-toplevel: \""+dir+"/*.conf\"\n"), 0o600))
 
 	for name, content := range files {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		require.NoError(t, os.Chmod(path, 0o644)) //nolint:gosec // as Unbound needs it
 	}
 
 	c := &control{}
@@ -131,6 +156,8 @@ func TestCreateStubZone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, fs.FileMode(0o644), info.Mode().Perm())
 	assert.Equal(t, []string{"corp.lantern"}, f.control.flushed)
+	require.Len(t, f.control.checkedPaths, 1)
+	assert.Equal(t, f.dir, filepath.Dir(f.control.checkedPaths[0]), "writes only to its own directory")
 	require.Len(t, f.control.checked, 1)
 	assert.Regexp(t, `^include-toplevel: "`+f.dir+`/lab.conf" include-toplevel: "`+f.dir+
 		`/stub-zones.conf.[A-Z0-9]+.tmp"\n$`, f.control.checked[0])
@@ -241,45 +268,202 @@ func TestChangesThatNeverReachUnbound(t *testing.T) {
 	}
 }
 
-func TestCheckFailureNamesTheRealFiles(t *testing.T) {
+const twoZones = "stub-zone:\n  name: a.lantern\n  stub-addr: 192.0.2.1\n" +
+	"stub-zone:\n  name: b.lantern\n  stub-addr: 192.0.2.2\n"
+
+func rendered(zones ...string) string {
+	text := written
+
+	for _, zone := range zones {
+		name, address, _ := strings.Cut(zone, " ")
+		text += "stub-zone:\n  name: \"" + name + "\"\n  stub-addr: " + address + "\n"
+	}
+
+	return text
+}
+
+func TestChangesKeepTheOtherZones(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		change func(*testing.T, fixture) error
+		want   string
+	}{
+		{
+			name: "create",
+			change: func(t *testing.T, f fixture) error {
+				return f.manager.CreateStubZone(t.Context(), stubZone(t, "c.lantern", "192.0.2.3"))
+			},
+			want: rendered("a.lantern 192.0.2.1", "b.lantern 192.0.2.2", "c.lantern 192.0.2.3"),
+		},
+		{
+			name: "update",
+			change: func(t *testing.T, f fixture) error {
+				return f.manager.UpdateStubZone(t.Context(), stubZone(t, "b.lantern", "192.0.2.9"))
+			},
+			want: rendered("a.lantern 192.0.2.1", "b.lantern 192.0.2.9"),
+		},
+		{
+			name: "delete",
+			change: func(t *testing.T, f fixture) error {
+				return f.manager.DeleteStubZone(t.Context(), stubZone(t, "b.lantern", "192.0.2.2").Name)
+			},
+			want: rendered("a.lantern 192.0.2.1"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := setup(t, map[string]string{"lab.conf": labFile, "stub-zones.conf": twoZones})
+
+			require.NoError(t, tt.change(t, f))
+
+			assert.Equal(t, map[string]string{"lab.conf": labFile, "stub-zones.conf": tt.want}, f.contents(t))
+		})
+	}
+}
+
+func TestReads(t *testing.T) {
+	t.Parallel()
+
+	f := setup(t, map[string]string{"lab.conf": labFile, "stub-zones.conf": twoZones, ".hidden.conf": "server:\n"})
+
+	zones, err := f.manager.StubZones()
+	require.NoError(t, err)
+	assert.Equal(t, []conf.StubZone{
+		stubZone(t, "lab.lantern", "192.0.2.1"),
+		stubZone(t, "a.lantern", "192.0.2.1"),
+		stubZone(t, "b.lantern", "192.0.2.2"),
+	}, zones)
+
+	zone, err := f.manager.FindStubZone(stubZone(t, "b.lantern", "192.0.2.2").Name)
+	require.NoError(t, err)
+	assert.Equal(t, stubZone(t, "b.lantern", "192.0.2.2"), zone)
+}
+
+func TestSymlinkOutOfTheDirectory(t *testing.T) {
+	t.Parallel()
+
+	f := setup(t, nil)
+	outside := filepath.Join(t.TempDir(), "outside.conf")
+	require.NoError(t, os.WriteFile(outside, []byte(labFile), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(f.dir, "link.conf")))
+
+	_, err := f.manager.StubZones()
+
+	var unreadable *unbound.UnreadableError
+	require.ErrorAs(t, err, &unreadable)
+	assert.Equal(t, filepath.Join(f.dir, "link.conf"), unreadable.File)
+}
+
+func TestFileUnboundCannotReadStopsChanges(t *testing.T) {
 	t.Parallel()
 
 	f := setup(t, map[string]string{"lab.conf": labFile})
-	f.control.check = []error{&unbound.CommandError{Output: []string{"first line", "second line"}}}
+	require.NoError(t, os.Chmod(filepath.Join(f.dir, "lab.conf"), 0o600))
 
 	err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 
+	var unreadable *unbound.UnreadableError
+	require.ErrorAs(t, err, &unreadable)
+	assert.Equal(t, filepath.Join(f.dir, "lab.conf"), unreadable.File)
+	assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
+	assert.Zero(t, f.control.reloads)
+}
+
+// checkFailure answers like unbound-checkconf, naming the files it was given.
+type checkFailure struct{ control }
+
+func (c *checkFailure) Check(_ context.Context, path string) error {
+	config, err := os.ReadFile(path) //nolint:gosec // the manager's own temporary file
+	if err != nil {
+		return err
+	}
+
+	temp := regexp.MustCompile(`[^"]+\.tmp`).FindString(string(config))
+
+	return &unbound.CommandError{Output: []string{temp + ":2: error: bad", path + ":1: error: worse"}}
+}
+
+func TestCheckFailureNamesTheRealFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	main := filepath.Join(t.TempDir(), "unbound.conf")
+	require.NoError(t, os.WriteFile(main, []byte("include-toplevel: \""+dir+"/*.conf\"\n"), 0o600))
+
+	m, err := unbound.NewManager(dir, main, &checkFailure{}, nil)
+	require.NoError(t, err)
+
+	err = m.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
+
 	var rejected *unbound.RejectedError
 	require.ErrorAs(t, err, &rejected)
-	assert.Equal(t, []string{"first line", "second line"}, rejected.Output)
+	assert.Equal(t, []string{
+		filepath.Join(dir, "stub-zones.conf") + ":2: error: bad",
+		main + ":1: error: worse",
+	}, rejected.Output)
 	assert.False(t, rejected.Stopped)
-	assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }
+
+// down is what unbound-control reports when Unbound isn't running.
+var down = &unbound.CommandError{Command: "unbound-control", Output: []string{"error: connect: Connection refused"}}
 
 func TestRollback(t *testing.T) {
 	t.Parallel()
 
-	down := assert.AnError
-
 	tests := []struct {
 		name    string
 		control control
-		want    *unbound.RejectedError
+		want    func(*testing.T, error)
+		reloads int
 	}{
 		{
 			name:    "the reload fails",
 			control: control{reload: []error{&unbound.CommandError{Output: []string{"error: reload"}}}},
-			want:    &unbound.RejectedError{Output: []string{"error: reload"}},
+			want: func(t *testing.T, err error) {
+				var rejected *unbound.RejectedError
+				require.ErrorAs(t, err, &rejected)
+				assert.Equal(t, []string{"error: reload"}, rejected.Output)
+				assert.False(t, rejected.Stopped)
+			},
+			reloads: 2,
 		},
 		{
-			name: "Unbound stops and comes back later",
-			control: control{
-				status: []error{nil, down},
-				reload: []error{nil, down, down, down},
+			name:    "Unbound stops and comes back later",
+			control: control{status: []error{nil, down, down, down}},
+			want: func(t *testing.T, err error) {
+				var rejected *unbound.RejectedError
+				require.ErrorAs(t, err, &rejected)
+				assert.Empty(t, rejected.Output)
+				assert.True(t, rejected.Stopped)
 			},
-			want: &unbound.RejectedError{Stopped: true},
+			reloads: 2,
 		},
-		{name: "the flush fails", control: control{flush: []error{down}}},
+		{
+			name:    "Unbound is too slow to answer",
+			control: control{status: []error{nil, context.DeadlineExceeded}},
+			want: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+
+				var rejected *unbound.RejectedError
+				assert.NotErrorAs(t, err, &rejected, "nothing says that Unbound stopped")
+			},
+			reloads: 2,
+		},
+		{
+			name:    "the flush fails",
+			control: control{flush: []error{assert.AnError}},
+			want:    func(t *testing.T, err error) { require.ErrorIs(t, err, assert.AnError) },
+			reloads: 2,
+		},
 	}
 
 	for _, tt := range tests {
@@ -293,44 +477,56 @@ func TestRollback(t *testing.T) {
 
 					err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 
-					if tt.want == nil {
-						require.ErrorIs(t, err, down)
-					} else {
-						var rejected *unbound.RejectedError
-						require.ErrorAs(t, err, &rejected)
-						assert.Equal(t, tt.want, rejected)
-					}
-
+					tt.want(t, err)
 					assert.Equal(t, files, f.contents(t))
-					assert.Empty(t, f.control.reload, "reloads until Unbound answers")
+					assert.Equal(t, tt.reloads, f.control.reloads)
 				})
 			}
 		})
 	}
 }
 
-func TestRollbackGivesUp(t *testing.T) {
+func TestFailedRollbackIsNotARejectedChange(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		f := setup(t, map[string]string{"lab.conf": labFile})
-		f.control.status = []error{nil, assert.AnError}
+	stays := make([]error, 1000)
+	for i := range stays {
+		stays[i] = down
+	}
 
-		reloads := make([]error, 1000)
-		for i := range reloads[1:] {
-			reloads[i+1] = assert.AnError
-		}
+	tests := []struct {
+		name    string
+		control control
+		reloads int
+	}{
+		{name: "Unbound stays down", control: control{status: append([]error{nil}, stays...)}, reloads: 1},
+		{name: "it stops again with the previous files", control: control{status: []error{nil, down, nil, down}}, reloads: 2},
+		{name: "the previous files are refused too", control: control{reload: []error{down, down}}, reloads: 2},
+	}
 
-		f.control.reload = reloads
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
+			synctest.Test(t, func(t *testing.T) {
+				f := setup(t, map[string]string{"lab.conf": labFile})
+				*f.control = tt.control
 
-		require.ErrorIs(t, err, assert.AnError)
+				err := f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 
-		var rejected *unbound.RejectedError
-		assert.NotErrorAs(t, err, &rejected, "a failed rollback isn't a rejected change")
-		assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
-	})
+				var (
+					failed   *unbound.RollbackError
+					rejected *unbound.RejectedError
+				)
+
+				require.ErrorAs(t, err, &failed)
+				assert.NotErrorAs(t, err, &rejected)
+				assert.Equal(t, filepath.Join(f.dir, "stub-zones.conf"), failed.File)
+				assert.Equal(t, tt.reloads, f.control.reloads)
+				assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
+			})
+		})
+	}
 }
 
 func TestChangeOutlivesTheRequest(t *testing.T) {
@@ -341,6 +537,20 @@ func TestChangeOutlivesTheRequest(t *testing.T) {
 	cancel()
 
 	require.NoError(t, f.manager.CreateStubZone(ctx, stubZone(t, "corp.lantern", "192.0.2.2")))
+}
+
+func TestKilledCommandIsNotAMessageFromUnbound(t *testing.T) {
+	t.Parallel()
+
+	script := filepath.Join(t.TempDir(), "checkconf")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nkill -9 $$\n"), 0o700)) //nolint:gosec // run below
+
+	err := unbound.Commands{CheckconfPath: script}.Check(t.Context(), "unused")
+
+	require.Error(t, err)
+
+	var failure *unbound.CommandError
+	assert.NotErrorAs(t, err, &failure)
 }
 
 func TestNewManagerNeedsTheInclude(t *testing.T) {

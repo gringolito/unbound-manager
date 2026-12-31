@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -173,6 +174,7 @@ func (a api) call(t *testing.T, method, path, token, body string) (*httptest.Res
 }
 
 type problem struct {
+	RequestID     string    `json:"requestId"`
 	Code          string    `json:"code"`
 	Detail        string    `json:"detail"`
 	Scope         string    `json:"scope"`
@@ -201,6 +203,7 @@ func TestOperations(t *testing.T) {
 		want                            string
 		location                        string
 		changes                         []string
+		entry                           string
 	}{
 		{
 			name: "list", method: "GET", path: "/stub-zones", scope: "unbound:read", status: 200,
@@ -217,12 +220,14 @@ func TestOperations(t *testing.T) {
 			want:     `{"name":"lab.example.net","addresses":["192.0.2.1","2001:db8::1"]}`,
 			location: "/api/v1/stub-zones/lab.example.net",
 			changes:  []string{"create lab.example.net 192.0.2.1 2001:db8::1"},
+			entry:    "lab.example.net",
 		},
 		{
 			name: "update", method: "PUT", path: "/stub-zones/corp.example.net", scope: "unbound:read unbound:write",
 			body: `{"addresses":["192.0.2.54"]}`, status: 200,
 			want:    `{"name":"corp.example.net","addresses":["192.0.2.54"]}`,
 			changes: []string{"update corp.example.net 192.0.2.54"},
+			entry:   "corp.example.net",
 		},
 		{
 			name: "delete", method: "DELETE", path: "/stub-zones/corp.example.net.", scope: "unbound:write",
@@ -244,6 +249,10 @@ func TestOperations(t *testing.T) {
 			assert.Equal(t, tt.changes, a.zones.changes)
 			assert.NotContains(t, a.logs.String(), token)
 
+			if tt.entry != "" {
+				assert.Contains(t, a.logs.String(), "entry="+tt.entry+" ")
+			}
+
 			if tt.want == "" {
 				assert.Empty(t, body)
 				return
@@ -262,7 +271,7 @@ func TestChangesAreLoggedWithTheSubject(t *testing.T) {
 	a.call(t, "DELETE", "/stub-zones/corp.example.net", a.token(t, "unbound:write"), "")
 
 	assert.Regexp(t, `level=INFO msg="change applied" request_id=\w+ operation=deleteStubZone `+
-		`subject=ci-runner status=204 entry=corp.example.net`, a.logs.String())
+		`subject=ci-runner entry=corp.example.net status=204`, a.logs.String())
 }
 
 func TestRejectedTokens(t *testing.T) {
@@ -308,6 +317,10 @@ func TestRejectedTokens(t *testing.T) {
 		{name: "HMAC with the public key", token: func(t *testing.T, a api) string {
 			return sign(t, jwt.SigningMethodHS256, publicPEM(t, &a.key.PublicKey), claimsFor("unbound:write"))
 		}},
+		{name: "marker in the header", token: func(*testing.T, api) string {
+			// {"alg":"MARKER","typ":"JWT"} . {} . x
+			return "eyJhbGciOiJNQVJLRVIiLCJ0eXAiOiJKV1QifQ.e30.eA"
+		}},
 		{name: "unsigned", token: func(t *testing.T, _ api) string {
 			return sign(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, claimsFor("unbound:write"))
 		}},
@@ -328,6 +341,7 @@ func TestRejectedTokens(t *testing.T) {
 
 			if token != "" {
 				assert.NotContains(t, a.logs.String(), token)
+				assert.NotContains(t, a.logs.String(), "MARKER")
 			}
 		})
 	}
@@ -426,6 +440,7 @@ func TestFailures(t *testing.T) {
 		status int
 		want   problem
 		log    string
+		method string
 	}{
 		{name: "not found", err: unbound.ErrNotFound, status: 404, want: problem{Code: "not_found", Detail: "The entry doesn't exist."}, log: "level=WARN"},
 		{
@@ -453,6 +468,15 @@ func TestFailures(t *testing.T) {
 			want: problem{Code: "internal_error", Detail: "The service failed to handle the request."},
 			log:  assert.AnError.Error(),
 		},
+		{
+			name: "delete a missing zone", method: "DELETE", err: unbound.ErrNotFound, status: 404,
+			want: problem{Code: "not_found", Detail: "The entry doesn't exist."}, log: "entry=a ",
+		},
+		{
+			name: "delete rejected", method: "DELETE", err: &unbound.RejectedError{Output: []string{"error: one"}}, status: 422,
+			want: problem{Code: "change_rejected", Detail: "Unbound rejected the change.", UnboundOutput: &[]string{"error: one"}},
+			log:  "entry=a ",
+		},
 	}
 
 	for _, tt := range tests {
@@ -463,7 +487,7 @@ func TestFailures(t *testing.T) {
 			a.zones.err = tt.err
 
 			// A list can't answer 404, 409 or 422, so the status picks an operation that can.
-			method, path, body := "PUT", "/stub-zones/a", `{"addresses":["192.0.2.1"]}`
+			method, path, body := cmp.Or(tt.method, "PUT"), "/stub-zones/a", `{"addresses":["192.0.2.1"]}`
 			if tt.status == http.StatusConflict {
 				method, path, body = "POST", "/stub-zones", `{"name":"a","addresses":["192.0.2.1"]}`
 			}
@@ -471,7 +495,12 @@ func TestFailures(t *testing.T) {
 			response, sent := a.call(t, method, path, a.token(t, "unbound:write"), body)
 
 			assert.Equal(t, tt.status, response.Code)
-			assert.Equal(t, tt.want, decode(t, sent))
+			p := decode(t, sent)
+			assert.Contains(t, a.logs.String(), "request_id="+p.RequestID+" ")
+			assert.Contains(t, a.logs.String(), "entry=a ")
+
+			p.RequestID = ""
+			assert.Equal(t, tt.want, p)
 			assert.Contains(t, a.logs.String(), tt.log)
 
 			if tt.status == http.StatusInternalServerError {

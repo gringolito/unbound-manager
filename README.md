@@ -26,9 +26,9 @@ include-toplevel: "/etc/unbound/unbound-manager.d/*.conf"
 
 The line has to be in that file itself, and the service refuses to start without it.
 
-You can edit the files in the directory by hand. They may hold only stub zones with `name` and
-`stub-addr`, and a change through the API rewrites the file that holds the zone, without its
-comments.
+You can edit the files in the directory by hand. They must be readable by everyone (mode 644), may
+hold only stub zones with `name` and `stub-addr`, and a change through the API rewrites the file
+that holds the zone, without its comments.
 
 ## Running
 

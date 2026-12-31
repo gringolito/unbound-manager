@@ -11,7 +11,8 @@ import (
 	"github.com/gringolito/unbound-manager/conf"
 )
 
-const commandTimeout = 10 * time.Second
+// Long enough for Unbound to check or load a large blocklist.
+const commandTimeout = 30 * time.Second
 
 // CommandError is a command that ran and exited with a failure.
 type CommandError struct {

@@ -28,7 +28,7 @@ type response struct {
 	status   int
 	location string
 	body     any
-	// entry names what a change touched, for the log.
+	// entry names what the request is about, for the log. Failures set it too.
 	entry string
 }
 
@@ -98,6 +98,10 @@ func (h *handler) serve(
 	}
 
 	res, err := serve(w, r)
+	if res.entry != "" {
+		log = log.With("entry", res.entry)
+	}
+
 	if err != nil {
 		h.fail(ctx, w, log, requestID, problemFor(err), err)
 
@@ -105,7 +109,7 @@ func (h *handler) serve(
 	}
 
 	if scope == scopeWrite {
-		log.InfoContext(ctx, "change applied", "status", res.status, "entry", res.entry)
+		log.InfoContext(ctx, "change applied", "status", res.status)
 	} else {
 		log.DebugContext(ctx, "request served", "status", res.status)
 	}
@@ -132,7 +136,7 @@ func (h *handler) fail(
 	attrs := []any{"status", p.Status, "detail", p.Detail}
 
 	if rejected, ok := errors.AsType[*unbound.RejectedError](cause); ok {
-		attrs = append(attrs, "unbound_output", rejected.Output)
+		attrs = append(attrs, "unbound_output", rejected.Output, "error", cause)
 	}
 
 	if p.Status >= http.StatusInternalServerError {

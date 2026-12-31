@@ -113,7 +113,8 @@ tags:
       Zones whose queries go to specific servers.
 
       Creating, changing or deleting a zone drops the cached answers for its names, so later queries
-      follow the change. The rest of the cache is kept.
+      follow the change. The rest of the cache is kept. An Unbound configured to serve expired
+      records may still answer with an old one for a while.
 
 security:
   - bearerAuth: []
@@ -948,7 +949,9 @@ paths:
       summary: Create a stub zone
       description: >-
         Sends the queries for a zone to the given servers, on port 53. A local zone may have the same
-        name. Unbound doesn't query loopback addresses unless its configuration allows it.
+        name. Unbound doesn't query loopback addresses unless its configuration allows it. It also
+        answers some names by itself, such as private reverse zones, `home.arpa` and names under
+        `test`: a stub zone for one of them has no effect unless that built-in answer is turned off.
       x-required-scope: unbound:write
       requestBody:
         required: true

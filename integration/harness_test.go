@@ -198,7 +198,7 @@ func (e *env) flags() map[string]string {
 		"tls-cert":  filepath.Join(e.dir, "tls.crt"),
 		"tls-key":   filepath.Join(e.dir, "tls.key"),
 		"token-key": filepath.Join(e.dir, "token.pub"),
-		"log-level": "debug",
+		"debug":     "true",
 	}
 }
 

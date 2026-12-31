@@ -20,6 +20,8 @@ import (
 const (
 	// Unbound must be able to read every managed file, whatever the service's umask.
 	fileMode = 0o644
+	// The copy of the main configuration is read only by the service's own unbound-checkconf.
+	checkMode = 0o600
 
 	changeTimeout   = 90 * time.Second
 	recoveryTimeout = 30 * time.Second
@@ -37,19 +39,35 @@ type Control interface {
 	Flush(ctx context.Context, zone conf.Name) error
 }
 
+var errNotWorldReadable = errors.New("not readable by everyone, so Unbound may not be able to read it")
+
 // RejectedError is a change that Unbound didn't take. The previous files are in place.
 type RejectedError struct {
 	// Output is Unbound's own message, empty when it stopped without answering.
 	Output  []string
 	Stopped bool
+	// Cause is how the stop was noticed.
+	Cause error
 }
 
 func (e *RejectedError) Error() string {
 	if e.Stopped {
-		return "unbound stopped after the reload"
+		return fmt.Sprintf("unbound stopped after the reload: %v", e.Cause)
 	}
 
 	return "unbound rejected the change: " + strings.Join(e.Output, "; ")
+}
+
+// RollbackError is a failed change that couldn't be undone. It doesn't unwrap, so it is never
+// taken for a change that Unbound rejected with the previous files in place.
+type RollbackError struct {
+	File   string
+	Change error
+	Err    error
+}
+
+func (e *RollbackError) Error() string {
+	return fmt.Sprintf("unbound: roll back %s after %q: %v", e.File, e.Change, e.Err)
 }
 
 // Manager owns the managed directory.
@@ -132,7 +150,7 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 		return fmt.Errorf("unbound: read %s: %w", name, err)
 	}
 
-	temp, err := m.writeTemp(name, content)
+	temp, err := m.writeTemp(name, content, fileMode)
 	if err != nil {
 		return err
 	}
@@ -160,13 +178,13 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 		return nil
 	}
 
-	m.log.WarnContext(ctx, "rolling back a change", "file", filepath.Join(m.dir, name), "error", err)
+	path := filepath.Join(m.dir, name)
 
 	if rollbackErr := m.rollback(ctx, name, previous, existed, zone); rollbackErr != nil {
-		return fmt.Errorf("unbound: roll back %s after %q: %w", name, err.Error(), rollbackErr)
+		return &RollbackError{File: path, Change: err, Err: rollbackErr}
 	}
 
-	return err
+	return fmt.Errorf("unbound: rolled back %s: %w", path, err)
 }
 
 // check validates a copy of the configuration in which temp takes the place of name.
@@ -174,6 +192,18 @@ func (m *Manager) check(ctx context.Context, name, temp string) error {
 	names, err := m.files()
 	if err != nil {
 		return err
+	}
+
+	// A reload stops Unbound when it can't read a file, and restoring this change wouldn't help if
+	// the file were another one.
+	for _, n := range names {
+		if n == name {
+			continue
+		}
+
+		if err := m.readableByUnbound(n); err != nil {
+			return &UnreadableError{File: filepath.Join(m.dir, n), Err: err}
+		}
 	}
 
 	if !slices.Contains(names, name) {
@@ -195,7 +225,7 @@ func (m *Manager) check(ctx context.Context, name, temp string) error {
 		return err
 	}
 
-	checkFile, err := m.writeTemp("check", config)
+	checkFile, err := m.writeTemp("check", config, checkMode)
 	if err != nil {
 		return err
 	}
@@ -237,10 +267,13 @@ func (m *Manager) load(ctx context.Context, zone conf.Name) error {
 	}
 
 	// The reload answers before Unbound reads the files. This waits for it and fails if it exited.
-	if err := m.control.Status(ctx); err != nil {
-		m.log.DebugContext(ctx, "no answer after the reload", "error", err)
+	err = m.control.Status(ctx)
+	if _, ok := errors.AsType[*CommandError](err); ok {
+		return &RejectedError{Stopped: true, Cause: err}
+	}
 
-		return &RejectedError{Stopped: true}
+	if err != nil {
+		return fmt.Errorf("unbound: wait for the reload: %w", err)
 	}
 
 	if err := m.control.Flush(ctx, zone); err != nil {
@@ -250,8 +283,8 @@ func (m *Manager) load(ctx context.Context, zone conf.Name) error {
 	return nil
 }
 
-// rollback restores the previous file and waits until Unbound has loaded it. An Unbound that exited
-// comes back only when systemd restarts it.
+// rollback restores the previous file and has Unbound load it. An Unbound that exited comes back
+// only when systemd restarts it.
 func (m *Manager) rollback(ctx context.Context, name string, previous []byte, existed bool, zone conf.Name) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
 	defer cancel()
@@ -264,9 +297,9 @@ func (m *Manager) rollback(ctx context.Context, name string, previous []byte, ex
 	defer ticker.Stop()
 
 	for {
-		err := m.load(ctx, zone)
+		err := m.control.Status(ctx)
 		if err == nil {
-			return nil
+			break
 		}
 
 		select {
@@ -275,6 +308,22 @@ func (m *Manager) rollback(ctx context.Context, name string, previous []byte, ex
 		case <-ticker.C:
 		}
 	}
+
+	// Reload once only: every reload that stops Unbound counts towards systemd's start limit.
+	return m.load(ctx, zone)
+}
+
+func (m *Manager) readableByUnbound(name string) error {
+	info, err := m.root.Stat(name)
+	if err != nil {
+		return err
+	}
+
+	if info.Mode().Perm()&0o004 == 0 {
+		return errNotWorldReadable
+	}
+
+	return nil
 }
 
 func (m *Manager) restore(name string, previous []byte, existed bool) error {
@@ -286,7 +335,7 @@ func (m *Manager) restore(name string, previous []byte, existed bool) error {
 		return m.syncDir()
 	}
 
-	temp, err := m.writeTemp(name, previous)
+	temp, err := m.writeTemp(name, previous, fileMode)
 	if err != nil {
 		return err
 	}
@@ -300,15 +349,15 @@ func (m *Manager) restore(name string, previous []byte, existed bool) error {
 }
 
 // writeTemp writes a synced temporary file and returns its name.
-func (m *Manager) writeTemp(name string, content []byte) (string, error) {
+func (m *Manager) writeTemp(name string, content []byte, mode fs.FileMode) (string, error) {
 	temp := name + "." + rand.Text() + tempSuffix
 
-	file, err := m.root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
+	file, err := m.root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return "", fmt.Errorf("unbound: create a temporary file: %w", err)
 	}
 
-	err = file.Chmod(fileMode)
+	err = file.Chmod(mode)
 	if err == nil {
 		_, err = file.Write(content)
 	}
