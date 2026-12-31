@@ -22,6 +22,8 @@ info:
     The API reads and changes the entries that it manages, including edits made to them by hand on the
     resolver. Entries declared elsewhere in Unbound's configuration aren't listed and can't be changed
     or deleted. Creating one of them fails with `already_exists`, and the error says which file has it.
+    Server options differ: one that is declared elsewhere can still be set, unless that declaration
+    overrides the API's value.
 
     ## Canonical forms
 
@@ -60,7 +62,7 @@ info:
     | 401    | `unauthenticated`          | The token is missing or isn't valid.                 |
     | 403    | `missing_scope`            | The token lacks the scope named in `scope`.          |
     | 404    | `not_found`                | The entry doesn't exist.                             |
-    | 409    | `already_exists`           | The entry is already declared, in the file `file`.   |
+    | 409    | `already_exists`           | The file `file` already declares or overrides it.    |
     | 409    | `conflicting_change`       | Another change got in the way. Retry the request.    |
     | 422    | `change_rejected`          | Unbound rejected the change. See `unboundOutput`.    |
     | 500    | `unreadable_configuration` | The file `file` can't be read as settings.           |
@@ -144,8 +146,10 @@ paths:
         would have without the API. Options that aren't in the request keep their state. Removing an
         option that the API doesn't manage succeeds and changes nothing.
 
-        If one option can't be applied, none is. Setting an option that is declared elsewhere in
-        Unbound's configuration fails with `already_exists`.
+        If one option can't be applied, none is. Setting an option that a declaration elsewhere in
+        Unbound's configuration overrides fails with `already_exists`, which names the option in
+        `option` and the overriding file in `file`. When several options are overridden, the error
+        names one of them.
 
         Changing a cache size or `num-threads` empties Unbound's cache.
 
@@ -183,7 +187,7 @@ paths:
         '403':
           $ref: '#/components/responses/MissingWriteScope'
         '409':
-          $ref: '#/components/responses/AlreadyExistsOrConflictingChange'
+          $ref: '#/components/responses/OptionOverriddenOrConflictingChange'
         '422':
           $ref: '#/components/responses/ChangeRejected'
         '500':
@@ -245,9 +249,7 @@ paths:
       operationId: createAccessControlRule
       tags: [Access control rules]
       summary: Create an access control rule
-      description: >-
-        Adds the rule for a network. Unbound applies the most specific rule that covers a client's
-        address.
+      description: Unbound applies the most specific rule that covers a client's address.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -326,9 +328,7 @@ paths:
       operationId: updateAccessControlRule
       tags: [Access control rules]
       summary: Change the action of an access control rule
-      description: >-
-        Replaces the action of an existing rule. To change the network, delete the rule and create
-        another.
+      description: To change the network, delete the rule and create another.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -370,7 +370,7 @@ paths:
       operationId: deleteAccessControlRule
       tags: [Access control rules]
       summary: Delete an access control rule
-      description: Removes the rule. Less specific rules then apply to the network.
+      description: Less specific rules then apply to the network.
       x-required-scope: unbound:write
       responses:
         '204':
@@ -596,7 +596,7 @@ paths:
       operationId: createLocalZone
       tags: [Local zones]
       summary: Create a local zone
-      description: Adds a local zone. A stub zone may have the same name.
+      description: A stub zone may have the same name.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -672,9 +672,7 @@ paths:
       operationId: updateLocalZone
       tags: [Local zones]
       summary: Change the type of a local zone
-      description: >-
-        Replaces the type of an existing local zone. To change the name, delete the zone and create
-        another.
+      description: To change the name, delete the zone and create another.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -1011,9 +1009,7 @@ paths:
       operationId: updateStubZone
       tags: [Stub zones]
       summary: Change the servers of a stub zone
-      description: >-
-        Replaces the server addresses of an existing stub zone. To change the name, delete the zone
-        and create another.
+      description: To change the name, delete the zone and create another.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -1510,12 +1506,35 @@ components:
     FilePath:
       type: string
       description: >-
-        Path of a file on the resolver. With `already_exists`, the file that declares the entry. With
-        `unreadable_configuration`, the file that can't be read.
+        Path of a file on the resolver. With `already_exists`, the file that declares the entry or
+        overrides the option. With `unreadable_configuration`, the file that can't be read.
       pattern: ^/[^\r\n]*$
       not:
         pattern: '[\r\n]'
       example: /etc/unbound/unbound.conf.d/corp.conf
+    ServerOptionName:
+      type: string
+      description: A server option, as named in `ServerOptions`.
+      enum:
+        - do-ip4
+        - do-ip6
+        - do-udp
+        - do-tcp
+        - prefer-ip4
+        - prefer-ip6
+        - num-threads
+        - so-rcvbuf
+        - so-sndbuf
+        - msg-cache-size
+        - rrset-cache-size
+        - cache-min-ttl
+        - cache-max-ttl
+        - prefetch
+        - prefetch-key
+        - hide-identity
+        - hide-version
+        - verbosity
+      example: num-threads
     ErrorCode:
       type: string
       description: What went wrong.
@@ -1564,6 +1583,8 @@ components:
           enum: [unbound:read, unbound:write]
         file:
           $ref: '#/components/schemas/FilePath'
+        option:
+          $ref: '#/components/schemas/ServerOptionName'
         unboundOutput:
           type: array
           description: >-
@@ -1623,6 +1644,11 @@ components:
             code:
               type: string
               enum: [already_exists]
+    OptionOverriddenProblem:
+      allOf:
+        - $ref: '#/components/schemas/AlreadyExistsProblem'
+        - type: object
+          required: [option]
     ConflictingChangeProblem:
       allOf:
         - $ref: '#/components/schemas/Problem'
@@ -1757,6 +1783,31 @@ components:
                 code: already_exists
                 requestId: 4f9c2a7e0b1d
                 file: /etc/unbound/unbound.conf.d/corp.conf
+            conflicting_change:
+              value:
+                status: 409
+                title: Conflict
+                detail: Another change got in the way. Retry the request.
+                code: conflicting_change
+                requestId: 4f9c2a7e0b1d
+    OptionOverriddenOrConflictingChange:
+      description: A declaration elsewhere overrides an option, or another change got in the way.
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/OptionOverriddenProblem'
+              - $ref: '#/components/schemas/ConflictingChangeProblem'
+          examples:
+            already_exists:
+              value:
+                status: 409
+                title: Conflict
+                detail: A declaration elsewhere overrides the option.
+                code: already_exists
+                requestId: 4f9c2a7e0b1d
+                file: /etc/unbound/unbound.conf.d/tuning.conf
+                option: num-threads
             conflicting_change:
               value:
                 status: 409
