@@ -2,7 +2,15 @@
 
 A small HTTPS API for changing specific settings of an [Unbound](https://nlnetlabs.nl/projects/unbound/) DNS resolver, without a shell or root on its host.
 
-There is no code yet. The requirements are in the [open epics](https://github.com/gringolito/unbound-manager/issues?q=is%3Aissue+label%3Atype%3Aepic).
+There is no code yet. The API is defined in [api/openapi.yaml](api/openapi.yaml), and the
+requirements are in the
+[open epics](https://github.com/gringolito/unbound-manager/issues?q=is%3Aissue+label%3Atype%3Aepic).
+
+Check the specification with:
+
+```sh
+npx @stoplight/spectral-cli@6.17.1 lint api/openapi.yaml --fail-severity=warn
+```
 
 ## License
 
