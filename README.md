@@ -50,7 +50,8 @@ specification lists the claims a token needs. The service doesn't issue tokens o
 ```sh
 go test -race ./...
 golangci-lint run --build-tags=integration
-./integration/run.sh # against a real Unbound, in a container
+./integration/run.sh # against Ubuntu 24.04's Unbound, in a container
+./integration/run.sh latest # against the latest Unbound release, built from source
 npx @stoplight/spectral-cli@6.17.1 lint api/openapi.yaml --fail-severity=warn
 ```
 
