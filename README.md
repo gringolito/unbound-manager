@@ -9,8 +9,10 @@ The service manages stub zones so far, and there is no package yet.
 ## Where the settings are kept
 
 The service keeps its settings in one directory of its own, `/etc/unbound/unbound-manager.d` by
-default, which Unbound's configuration includes. The API returns what is in that directory and the
-service changes nothing outside it.
+default. The API returns what is in that directory and the service changes nothing outside it.
+
+So the service doesn't set itself up: it creates neither the directory nor the line that makes
+Unbound include it. Do both yourself before starting it.
 
 Create the directory, owned by the user that runs the service and readable by Unbound:
 
@@ -24,7 +26,7 @@ Then add this line at the **end** of `/etc/unbound/unbound.conf` and reload Unbo
 include-toplevel: "/etc/unbound/unbound-manager.d/*.conf"
 ```
 
-The line has to be in that file itself, and the service refuses to start without it.
+The line has to be in that file itself. The service refuses to start without it.
 
 You can edit the files in the directory by hand. They must be readable by everyone (mode 644), may
 hold only stub zones with `name` and `stub-addr`, and a change through the API rewrites the file

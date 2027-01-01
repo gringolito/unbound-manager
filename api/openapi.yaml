@@ -13,9 +13,10 @@ info:
 
     ## Where the settings are kept
 
-    The service keeps the settings it manages in one directory of its own on the resolver, which
-    Unbound's configuration includes. The API returns what is in that directory and changes nothing
-    outside it. In this document, the entries that the API manages are the ones in that directory.
+    The service keeps the settings it manages in one directory of its own on the resolver. Whoever
+    installs the service has to make Unbound's configuration include that directory; the service
+    doesn't add the include. The API returns what is in that directory and changes nothing outside
+    it. In this document, the entries that the API manages are the ones in that directory.
 
     ## Successful changes
 
