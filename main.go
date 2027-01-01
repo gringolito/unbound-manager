@@ -29,6 +29,7 @@ const (
 
 type options struct {
 	listen, tlsCert, tlsKey, tokenKey string
+	tlsClientCA                       string
 	configDir, unboundConfig          string
 	control, checkconf                string
 	debug                             bool
@@ -40,6 +41,8 @@ func main() {
 	flag.StringVar(&o.listen, "listen", ":8443", "address to listen on")
 	flag.StringVar(&o.tlsCert, "tls-cert", "", "TLS certificate file (required)")
 	flag.StringVar(&o.tlsKey, "tls-key", "", "TLS private key file (required)")
+	flag.StringVar(&o.tlsClientCA, "tls-client-ca", "",
+		"PEM certificate authority; when set, clients need a certificate it signed, as well as a token")
 	flag.StringVar(&o.tokenKey, "token-key", "", "PEM public key that verifies bearer tokens (required)")
 	flag.StringVar(&o.configDir, "config-dir", "/etc/unbound/unbound-manager.d", "directory the service keeps its settings in")
 	flag.StringVar(&o.unboundConfig, "unbound-config", "/etc/unbound/unbound.conf", "Unbound's main configuration file")
@@ -76,6 +79,19 @@ func run(o options, log *slog.Logger) error {
 		return fmt.Errorf("load the TLS certificate: %w", err)
 	}
 
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+
+	if o.tlsClientCA != "" {
+		authorities, err := os.ReadFile(o.tlsClientCA)
+		if err != nil {
+			return fmt.Errorf("read the client certificate authority: %w", err)
+		}
+
+		if err := httpapi.RequireClientCertificate(tlsConfig, authorities); err != nil {
+			return fmt.Errorf("use the client certificate authority %s: %w", o.tlsClientCA, err)
+		}
+	}
+
 	publicKey, err := os.ReadFile(o.tokenKey)
 	if err != nil {
 		return fmt.Errorf("read the token key: %w", err)
@@ -106,7 +122,7 @@ func run(o options, log *slog.Logger) error {
 	server := &http.Server{
 		Addr:              o.listen,
 		Handler:           httpapi.New(manager, verifier, log),
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12},
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: readTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
@@ -114,7 +130,8 @@ func run(o options, log *slog.Logger) error {
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 
-	log.Info("listening", "address", o.listen, "config_dir", configDir)
+	log.Info("listening", "address", o.listen, "config_dir", configDir,
+		"client_certificates", o.tlsClientCA != "")
 
 	return serve(server, log)
 }

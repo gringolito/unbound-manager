@@ -63,6 +63,11 @@ info:
     - `unbound:read` reads settings.
     - `unbound:write` creates, changes and deletes them. It also allows reading.
 
+    The service can also be set up to require a TLS client certificate, signed by an authority that
+    its administrator chooses. Every request then needs both the certificate and a token: the
+    certificate doesn't replace the token and grants no scope. A client without an acceptable
+    certificate is refused during the TLS handshake, so it gets no HTTP response.
+
     ## Errors
 
     Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457). Decide what to do from the
