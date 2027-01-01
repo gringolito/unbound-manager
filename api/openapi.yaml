@@ -24,6 +24,17 @@ info:
     with it. A change that fails leaves the settings as they were. Some server options and stub zones
     are exceptions, described under *Server options* and *Stub zones*.
 
+    ## Simultaneous changes
+
+    Changes are applied one at a time. A change sent while another is being applied waits for its
+    turn. One that is still waiting after 45 seconds fails with `conflicting_change` and changes
+    nothing, and one whose client disconnects while it waits is dropped.
+
+    A change that Unbound stops on can take more than a minute to undo. A change that has started
+    finishes or is undone even if the client disconnects, so after a request that got no response,
+    read the settings to learn what happened. Reads don't wait, and show a change once it has
+    succeeded.
+
     ## Which entries the API shows
 
     The API reads and changes the entries that it manages, including edits made to them by hand on the

@@ -42,25 +42,20 @@ type zoneFile struct {
 
 // yagni: reads every managed file on each request; cache them if reads get slow.
 func (m *Manager) stubZoneFiles() ([]zoneFile, error) {
-	names, err := m.files()
+	managed, err := m.confirmedFiles()
 	if err != nil {
 		return nil, err
 	}
 
-	files := make([]zoneFile, 0, len(names))
+	files := make([]zoneFile, 0, len(managed))
 	seen := map[conf.Name]bool{}
 
-	for _, name := range names {
+	for _, file := range managed {
 		unreadable := func(err error) error {
-			return &UnreadableError{File: filepath.Join(m.dir, name), Err: err}
+			return &UnreadableError{File: filepath.Join(m.dir, file.name), Err: err}
 		}
 
-		data, err := m.root.ReadFile(name)
-		if err != nil {
-			return nil, unreadable(err)
-		}
-
-		zones, err := conf.ParseStubZones(data)
+		zones, err := conf.ParseStubZones(file.data)
 		if err != nil {
 			return nil, unreadable(err)
 		}
@@ -74,7 +69,7 @@ func (m *Manager) stubZoneFiles() ([]zoneFile, error) {
 			seen[zone.Name] = true
 		}
 
-		files = append(files, zoneFile{name: name, zones: zones})
+		files = append(files, zoneFile{name: file.name, zones: zones})
 	}
 
 	return files, nil
@@ -119,52 +114,59 @@ func (m *Manager) FindStubZone(name conf.Name) (conf.StubZone, error) {
 	return file.zones[i], nil
 }
 
-// yagni: changes aren't serialized, so simultaneous ones can lose an update (issue #5).
 func (m *Manager) CreateStubZone(ctx context.Context, zone conf.StubZone) error {
-	files, err := m.stubZoneFiles()
-	if err != nil {
-		return err
-	}
+	return m.change(ctx, func() (edit, error) {
+		files, err := m.stubZoneFiles()
+		if err != nil {
+			return edit{}, err
+		}
 
-	if file, _, found := find(files, zone.Name); found {
-		return &ExistsError{File: filepath.Join(m.dir, file.name)}
-	}
+		if file, _, found := find(files, zone.Name); found {
+			return edit{}, &ExistsError{File: filepath.Join(m.dir, file.name)}
+		}
 
-	var zones []conf.StubZone
+		var zones []conf.StubZone
 
-	if i := slices.IndexFunc(files, func(f zoneFile) bool { return f.name == stubZonesFile }); i >= 0 {
-		zones = files[i].zones
-	}
+		if i := slices.IndexFunc(files, func(f zoneFile) bool { return f.name == stubZonesFile }); i >= 0 {
+			zones = files[i].zones
+		}
 
-	return m.apply(ctx, stubZonesFile, conf.RenderStubZones(append(zones, zone)), zone.Name)
+		return edit{file: stubZonesFile, content: conf.RenderStubZones(append(zones, zone)), zone: zone.Name}, nil
+	})
 }
 
 func (m *Manager) UpdateStubZone(ctx context.Context, zone conf.StubZone) error {
-	files, err := m.stubZoneFiles()
-	if err != nil {
-		return err
-	}
+	return m.change(ctx, func() (edit, error) {
+		files, err := m.stubZoneFiles()
+		if err != nil {
+			return edit{}, err
+		}
 
-	file, i, found := find(files, zone.Name)
-	if !found {
-		return ErrNotFound
-	}
+		file, i, found := find(files, zone.Name)
+		if !found {
+			return edit{}, ErrNotFound
+		}
 
-	file.zones[i] = zone
+		file.zones[i] = zone
 
-	return m.apply(ctx, file.name, conf.RenderStubZones(file.zones), zone.Name)
+		return edit{file: file.name, content: conf.RenderStubZones(file.zones), zone: zone.Name}, nil
+	})
 }
 
 func (m *Manager) DeleteStubZone(ctx context.Context, name conf.Name) error {
-	files, err := m.stubZoneFiles()
-	if err != nil {
-		return err
-	}
+	return m.change(ctx, func() (edit, error) {
+		files, err := m.stubZoneFiles()
+		if err != nil {
+			return edit{}, err
+		}
 
-	file, i, found := find(files, name)
-	if !found {
-		return ErrNotFound
-	}
+		file, i, found := find(files, name)
+		if !found {
+			return edit{}, ErrNotFound
+		}
 
-	return m.apply(ctx, file.name, conf.RenderStubZones(slices.Delete(file.zones, i, i+1)), name)
+		content := conf.RenderStubZones(slices.Delete(file.zones, i, i+1))
+
+		return edit{file: file.name, content: content, zone: name}, nil
+	})
 }

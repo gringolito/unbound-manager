@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gringolito/unbound-manager/conf"
@@ -66,6 +67,14 @@ type Manager struct {
 	config  string
 	control Control
 	log     *slog.Logger
+
+	// turn holds a token while a change runs. Changes waiting to send one form the queue, which,
+	// unlike the queue for a mutex, they can leave.
+	turn chan struct{}
+	mu   sync.RWMutex
+	// held is the change that Unbound hasn't confirmed, which reads don't show. It stays when a
+	// rollback fails.
+	held *pendingChange
 }
 
 // NewManager opens the managed directory dir. config is Unbound's main configuration file, which
@@ -80,7 +89,7 @@ func NewManager(dir, config string, control Control, log *slog.Logger) (*Manager
 		log = slog.Default()
 	}
 
-	m := &Manager{root: root, dir: dir, config: config, control: control, log: log}
+	m := &Manager{root: root, dir: dir, config: config, control: control, log: log, turn: make(chan struct{}, 1)}
 
 	if _, err := m.checkConfig(nil); err != nil {
 		return nil, errors.Join(err, root.Close())
@@ -124,12 +133,10 @@ func (m *Manager) files() ([]string, error) {
 	return names, nil
 }
 
-// apply replaces one managed file, has Unbound load it and drops the cached answers for zone. A
+// apply replaces one managed file, has Unbound load it and drops the cached answers for a zone. A
 // change that Unbound doesn't take is rolled back.
-func (m *Manager) apply(ctx context.Context, name string, content []byte, zone conf.Name) error {
-	// A dropped connection must not stop a change between the write and the reload.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeTimeout)
-	defer cancel()
+func (m *Manager) apply(ctx context.Context, e edit) error {
+	name := e.file
 
 	previous, err := m.root.ReadFile(name)
 	existed := err == nil
@@ -138,7 +145,7 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 		return fmt.Errorf("unbound: read %s: %w", name, err)
 	}
 
-	temp, err := m.writeTemp(name, content, fileMode)
+	temp, err := m.writeTemp(name, e.content, fileMode)
 	if err != nil {
 		return err
 	}
@@ -153,13 +160,27 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 		return fmt.Errorf("unbound: not answering before the change: %w", err)
 	}
 
+	pending := &pendingChange{
+		File: name, Zone: e.zone.String(), Existed: existed, Previous: previous, Written: e.content,
+	}
+	if err := m.writePending(pending); err != nil {
+		return err
+	}
+
+	m.hold(pending)
+
 	if err := m.root.Rename(temp, name); err != nil {
-		return fmt.Errorf("unbound: replace %s: %w", name, err)
+		return errors.Join(fmt.Errorf("unbound: replace %s: %w", name, err), m.clearPending())
 	}
 
 	err = m.syncDir()
 	if err == nil {
-		err = m.load(ctx, zone)
+		err = m.load(ctx, e.zone)
+	}
+
+	// Left behind, the pending change would be undone later, so failing to clear it fails the change.
+	if err == nil {
+		err = m.clearPending()
 	}
 
 	if err == nil {
@@ -168,7 +189,10 @@ func (m *Manager) apply(ctx context.Context, name string, content []byte, zone c
 
 	path := filepath.Join(m.dir, name)
 
-	if rollbackErr := m.rollback(ctx, name, previous, existed, zone); rollbackErr != nil {
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+	defer cancel()
+
+	if rollbackErr := m.undo(recovery, pending, m.waitForUnbound); rollbackErr != nil {
 		// Not wrapped: this must not be taken for a rejected change, whose previous files are in use.
 		return fmt.Errorf("unbound: roll back %s after %s: %s", path, err.Error(), rollbackErr.Error())
 	}
@@ -265,41 +289,15 @@ func (m *Manager) load(ctx context.Context, zone conf.Name) error {
 		return fmt.Errorf("unbound: wait for the reload: %w", err)
 	}
 
+	if zone == (conf.Name{}) {
+		return nil
+	}
+
 	if err := m.control.Flush(ctx, zone); err != nil {
 		return fmt.Errorf("unbound: flush %s from the cache: %w", zone, err)
 	}
 
 	return nil
-}
-
-// rollback restores the previous file and has Unbound load it. An Unbound that exited comes back
-// only when systemd restarts it.
-func (m *Manager) rollback(ctx context.Context, name string, previous []byte, existed bool, zone conf.Name) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
-	defer cancel()
-
-	if err := m.restore(name, previous, existed); err != nil {
-		return err
-	}
-
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-
-	for {
-		err := m.control.Status(ctx)
-		if err == nil {
-			break
-		}
-
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("unbound didn't answer with the previous files: %w", err)
-		case <-ticker.C:
-		}
-	}
-
-	// Reload once only: every reload that stops Unbound counts towards systemd's start limit.
-	return m.load(ctx, zone)
 }
 
 func (m *Manager) readableByUnbound(name string) error {
@@ -317,7 +315,7 @@ func (m *Manager) readableByUnbound(name string) error {
 
 func (m *Manager) restore(name string, previous []byte, existed bool) error {
 	if !existed {
-		if err := m.root.Remove(name); err != nil {
+		if err := m.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("unbound: remove %s: %w", name, err)
 		}
 
