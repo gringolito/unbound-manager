@@ -313,9 +313,17 @@ func (m *Manager) readableByUnbound(name string) error {
 	return nil
 }
 
+// removeBetweenReads keeps a read from listing a managed file that is gone by the time it opens it.
+func (m *Manager) removeBetweenReads(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.root.Remove(name)
+}
+
 func (m *Manager) restore(name string, previous []byte, existed bool) error {
 	if !existed {
-		if err := m.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := m.removeBetweenReads(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("unbound: remove %s: %w", name, err)
 		}
 
