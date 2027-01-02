@@ -52,15 +52,9 @@ func TestClientCertificateIsRequired(t *testing.T) {
 	writeFile(t, path, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: authorityDER})), 0o644)
 	e.startService(func(flags map[string]string) { flags["tls-client-ca"] = path })
 
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, serviceURL+"/stub-zones", http.NoBody)
-	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer "+e.token("unbound:write"))
-
-	response, err := e.client.Do(request)
-	if err == nil {
-		require.NoError(t, response.Body.Close())
-	}
-
+	// A read token is enough for the request, so only the missing certificate can refuse it.
+	token := e.token("unbound:read")
+	_, _, err = e.send(http.MethodGet, "/stub-zones", "", token)
 	require.ErrorContains(t, err, "remote error: tls:")
 
 	transport, ok := e.client.Transport.(*http.Transport)
@@ -68,6 +62,7 @@ func TestClientCertificateIsRequired(t *testing.T) {
 
 	transport.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey}}
 
-	status, body := e.call(http.MethodGet, "/stub-zones", "")
+	status, body, err := e.send(http.MethodGet, "/stub-zones", "", token)
+	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status, body)
 }
