@@ -95,8 +95,8 @@ func (e entries[T, K]) unique(dir string, files []settingsFile) error {
 	return nil
 }
 
-// find returns the file that holds the entry and the entry's place in it.
-func (e entries[T, K]) find(files []settingsFile, key K) (*settingsFile, int, bool) {
+// locate returns the file that holds the entry and the entry's place in it.
+func (e entries[T, K]) locate(files []settingsFile, key K) (*settingsFile, int, bool) {
 	for i := range files {
 		j := slices.IndexFunc(*e.list(&files[i].settings), func(entry T) bool { return e.key(entry) == key })
 		if j >= 0 {
@@ -130,7 +130,7 @@ func (e entries[T, K]) all(m *Manager) ([]T, error) {
 	return all, nil
 }
 
-func (e entries[T, K]) get(m *Manager, key K) (T, error) {
+func (e entries[T, K]) find(m *Manager, key K) (T, error) {
 	var none T
 
 	files, err := m.settingsFiles()
@@ -138,7 +138,7 @@ func (e entries[T, K]) get(m *Manager, key K) (T, error) {
 		return none, err
 	}
 
-	file, i, found := e.find(files, key)
+	file, i, found := e.locate(files, key)
 	if !found {
 		return none, ErrNotFound
 	}
@@ -155,7 +155,7 @@ func (e entries[T, K]) create(ctx context.Context, m *Manager, entry T) error {
 			return edit{}, err
 		}
 
-		if file, _, found := e.find(files, key); found {
+		if file, _, found := e.locate(files, key); found {
 			return edit{}, &ExistsError{File: filepath.Join(m.dir, file.name)}
 		}
 
@@ -185,7 +185,7 @@ func (e entries[T, K]) update(ctx context.Context, m *Manager, entry T) error {
 			return edit{}, err
 		}
 
-		file, i, found := e.find(files, key)
+		file, i, found := e.locate(files, key)
 		if !found {
 			return edit{}, ErrNotFound
 		}
@@ -207,7 +207,7 @@ func (e entries[T, K]) delete(ctx context.Context, m *Manager, key K) error {
 			return edit{}, err
 		}
 
-		file, i, found := e.find(files, key)
+		file, i, found := e.locate(files, key)
 		if !found {
 			return edit{}, ErrNotFound
 		}

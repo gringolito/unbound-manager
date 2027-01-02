@@ -18,7 +18,7 @@ func (m *Manager) AccessControlRules() ([]conf.AccessControlRule, error) {
 }
 
 func (m *Manager) FindAccessControlRule(network conf.Network) (conf.AccessControlRule, error) {
-	return accessControlRules.get(m, network)
+	return accessControlRules.find(m, network)
 }
 
 func (m *Manager) CreateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error {

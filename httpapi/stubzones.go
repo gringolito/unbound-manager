@@ -9,6 +9,8 @@ import (
 	"github.com/gringolito/unbound-manager/conf"
 )
 
+const stubZonesPath = basePath + "/stub-zones"
+
 type stubZone struct {
 	Name      string   `json:"name"`
 	Addresses []string `json:"addresses"`
@@ -24,7 +26,7 @@ func toStubZone(zone conf.StubZone) stubZone {
 }
 
 func (h *handler) listStubZones(http.ResponseWriter, *http.Request) (response, error) {
-	zones, err := h.settings.StubZones()
+	zones, err := h.manager.StubZones()
 	if err != nil {
 		return response{}, err
 	}
@@ -45,7 +47,7 @@ func (h *handler) readStubZone(_ http.ResponseWriter, r *http.Request) (response
 		return response{}, invalid
 	}
 
-	zone, err := h.settings.FindStubZone(name)
+	zone, err := h.manager.FindStubZone(name)
 	if err != nil {
 		return response{entry: name.String()}, err
 	}
@@ -69,13 +71,13 @@ func (h *handler) createStubZone(w http.ResponseWriter, r *http.Request) (respon
 		return response{entry: zone.Name.String()}, invalid
 	}
 
-	if err := h.settings.CreateStubZone(r.Context(), zone); err != nil {
+	if err := h.manager.CreateStubZone(r.Context(), zone); err != nil {
 		return response{entry: zone.Name.String()}, err
 	}
 
 	return response{
 		status:   http.StatusCreated,
-		location: basePath + "/stub-zones/" + zone.Name.String(),
+		location: stubZonesPath + "/" + zone.Name.String(),
 		body:     toStubZone(zone),
 		entry:    zone.Name.String(),
 	}, nil
@@ -98,7 +100,7 @@ func (h *handler) updateStubZone(w http.ResponseWriter, r *http.Request) (respon
 		return response{entry: zone.Name.String()}, invalid
 	}
 
-	if err := h.settings.UpdateStubZone(r.Context(), zone); err != nil {
+	if err := h.manager.UpdateStubZone(r.Context(), zone); err != nil {
 		return response{entry: zone.Name.String()}, err
 	}
 
@@ -113,7 +115,7 @@ func (h *handler) deleteStubZone(_ http.ResponseWriter, r *http.Request) (respon
 		return response{}, invalid
 	}
 
-	if err := h.settings.DeleteStubZone(r.Context(), name); err != nil {
+	if err := h.manager.DeleteStubZone(r.Context(), name); err != nil {
 		return response{entry: name.String()}, err
 	}
 

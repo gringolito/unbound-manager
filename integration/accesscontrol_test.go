@@ -27,12 +27,12 @@ const (
 	refused = "RCodeRefused"
 )
 
-// reply asks Unbound for host and returns the address it answers with, the code of an answer without
-// one, or "dropped".
-func reply(t *testing.T) string {
+// reply asks Unbound for host from the loopback address server, and returns the address it answers
+// with, the code of an answer without one, or "dropped".
+func reply(t *testing.T, server string) string {
 	t.Helper()
 
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "udp", "127.0.0.1:53")
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "udp", net.JoinHostPort(server, "53"))
 	require.NoError(t, err)
 
 	defer func() { assert.NoError(t, conn.Close()) }()
@@ -73,44 +73,89 @@ func reply(t *testing.T) string {
 }
 
 func TestAccessControlRuleLifecycle(t *testing.T) {
-	e := setup(t)
-	startStub(t, firstStub, firstAnswer)
-	e.startService()
+	tests := []struct {
+		name, client, network, sameNetwork, path string
+	}{
+		{name: "IPv4", client: "127.0.0.1", network: "127.0.0.0/8", sameNetwork: "127.9.9.9/8", path: "127.0.0.1/8"},
+		{name: "IPv6", client: "::1", network: "::1/128", sameNetwork: "0:0:0:0:0:0:0:1", path: "0::1/128"},
+	}
 
-	status, body := e.call(http.MethodPost, "/stub-zones", createCorp)
-	require.Equal(t, http.StatusCreated, status, body)
-	require.Equal(t, firstAnswer, reply(t))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := setup(t)
+			startStub(t, firstStub, firstAnswer)
+			e.startService()
 
-	status, body = e.call(http.MethodPost, "/access-control-rules", denyLocal)
-	require.Equal(t, http.StatusCreated, status, body)
-	assert.Equal(t, dropped, reply(t))
+			status, body := e.call(http.MethodPost, "/stub-zones", createCorp)
+			require.Equal(t, http.StatusCreated, status, body)
+			require.Equal(t, firstAnswer, reply(t, tt.client))
 
-	info, err := os.Stat(rulesFile)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o644), info.Mode())
+			status, body = e.call(http.MethodPost, "/access-control-rules",
+				`{"network":"`+tt.network+`","action":"deny"}`)
+			require.Equal(t, http.StatusCreated, status, body)
+			assert.Equal(t, dropped, reply(t, tt.client))
 
-	status, body = e.call(http.MethodPost, "/access-control-rules", `{"network":"127.9.9.9/8","action":"allow"}`)
-	assert.Equal(t, http.StatusConflict, status, body)
-	assert.Contains(t, body, rulesFile)
+			info, err := os.Stat(rulesFile)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o644), info.Mode())
 
-	status, body = e.call(http.MethodPut, "/access-control-rules/127.0.0.1/8", `{"action":"refuse"}`)
-	require.Equal(t, http.StatusOK, status, body)
-	assert.Equal(t, refused, reply(t))
+			status, body = e.call(http.MethodPost, "/access-control-rules",
+				`{"network":"`+tt.sameNetwork+`","action":"allow"}`)
+			assert.Equal(t, http.StatusConflict, status, body)
+			assert.Contains(t, body, rulesFile)
 
-	status, body = e.call(http.MethodGet, "/access-control-rules", "")
-	require.Equal(t, http.StatusOK, status, body)
-	assert.JSONEq(t, `[{"network":"127.0.0.0/8","action":"refuse"}]`, body)
+			path := "/access-control-rules/" + tt.path
+			status, body = e.call(http.MethodPut, path, `{"action":"refuse"}`)
+			require.Equal(t, http.StatusOK, status, body)
+			assert.Equal(t, refused, reply(t, tt.client))
 
-	status, body = e.call(http.MethodDelete, "/access-control-rules/127.0.0.0/8", "")
-	require.Equal(t, http.StatusNoContent, status, body)
-	assert.Equal(t, firstAnswer, reply(t))
+			status, body = e.call(http.MethodGet, "/access-control-rules", "")
+			require.Equal(t, http.StatusOK, status, body)
+			assert.JSONEq(t, `[{"network":"`+tt.network+`","action":"refuse"}]`, body)
 
-	status, body = e.call(http.MethodGet, "/access-control-rules/127.0.0.0/8", "")
-	assert.Equal(t, http.StatusNotFound, status, body)
+			status, body = e.call(http.MethodDelete, path, "")
+			require.Equal(t, http.StatusNoContent, status, body)
+			assert.Equal(t, firstAnswer, reply(t, tt.client))
 
-	assert.Zero(t, e.unbound.restartCount())
-	assert.Regexp(t, `msg="change applied".*operation=deleteAccessControlRule subject=ci-runner entry=127.0.0.0/8`,
-		e.service.log.String())
+			status, body = e.call(http.MethodGet, path, "")
+			assert.Equal(t, http.StatusNotFound, status, body)
+
+			assert.Zero(t, e.unbound.restartCount())
+			assert.Contains(t, e.service.log.String(),
+				"operation=deleteAccessControlRule subject=ci-runner entry="+tt.network+" ")
+		})
+	}
+}
+
+// The service refuses these spellings as duplicates, which is right only while Unbound reads each
+// pair as one network, where the later declaration decides.
+func TestUnboundReadsSpellingsAsOneNetwork(t *testing.T) {
+	tests := []struct {
+		name, spelling, canonical, client string
+	}{
+		{name: "host bits set", spelling: "127.9.9.9/8", canonical: "127.0.0.0/8", client: "127.0.0.1"},
+		{name: "no prefix length", spelling: "127.0.0.1", canonical: "127.0.0.1/32", client: "127.0.0.1"},
+		{name: "leading zero in the length", spelling: "127.1.0.0/08", canonical: "127.0.0.0/8", client: "127.0.0.1"},
+		{name: "signed length", spelling: "127.1.0.0/+8", canonical: "127.0.0.0/8", client: "127.0.0.1"},
+		{name: "IPv6 spelled out", spelling: "0:0:0:0:0:0:0:1", canonical: "::1/128", client: "::1"},
+		{name: "zone identifier", spelling: "::1%lo", canonical: "::1/128", client: "::1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := setup(t)
+			t.Cleanup(func() { assert.NoError(t, os.Remove(adminConfig)) })
+
+			for _, order := range [][2]string{{tt.spelling, tt.canonical}, {tt.canonical, tt.spelling}} {
+				writeFile(t, adminConfig, "server:\n  access-control: "+order[0]+" deny\n"+
+					"  access-control: "+order[1]+" refuse\n", 0o644)
+				e.unbound.stop()
+				e.unbound.start()
+
+				assert.Equal(t, refused, reply(t, tt.client), "%s last", order[1])
+			}
+		})
+	}
 }
 
 func TestEveryAccessControlAction(t *testing.T) {
@@ -139,11 +184,11 @@ func TestChangesWhileTheHostIsDenied(t *testing.T) {
 
 	status, body = e.call(http.MethodPost, "/stub-zones", createCorp)
 	require.Equal(t, http.StatusCreated, status, body)
-	assert.Equal(t, dropped, reply(t))
+	assert.Equal(t, dropped, reply(t, "127.0.0.1"))
 
 	status, body = e.call(http.MethodDelete, "/access-control-rules/127.0.0.0/8", "")
 	require.Equal(t, http.StatusNoContent, status, body)
-	assert.Equal(t, firstAnswer, reply(t))
+	assert.Equal(t, firstAnswer, reply(t, "127.0.0.1"))
 	assert.Zero(t, e.unbound.restartCount())
 }
 
@@ -181,13 +226,13 @@ func TestRecoveryWhileTheHostIsDenied(t *testing.T) {
 		t.Fatal("the service is still running")
 	}
 
-	require.Equal(t, firstAnswer, reply(t))
+	require.Equal(t, firstAnswer, reply(t, "127.0.0.1"))
 
 	e.startService()
 
 	assert.Equal(t, previous, readFile(t, rulesFile))
 	assert.Equal(t, []string{"access-control.conf", "stub-zones.conf"}, managedFiles(t))
-	assert.Equal(t, dropped, reply(t))
+	assert.Equal(t, dropped, reply(t, "127.0.0.1"))
 }
 
 func TestBothKindsInAFileEditedByHand(t *testing.T) {
@@ -200,7 +245,7 @@ func TestBothKindsInAFileEditedByHand(t *testing.T) {
 	e.unbound.stop()
 	e.unbound.start()
 	e.startService()
-	require.Equal(t, refused, reply(t))
+	require.Equal(t, refused, reply(t, "127.0.0.1"))
 
 	status, body := e.call(http.MethodGet, "/access-control-rules", "")
 	require.Equal(t, http.StatusOK, status, body)
@@ -208,7 +253,7 @@ func TestBothKindsInAFileEditedByHand(t *testing.T) {
 
 	status, body = e.call(http.MethodPut, "/access-control-rules/127.0.0.0/8", `{"action":"allow"}`)
 	require.Equal(t, http.StatusOK, status, body)
-	assert.Equal(t, firstAnswer, reply(t))
+	assert.Equal(t, firstAnswer, reply(t, "127.0.0.1"))
 
 	status, body = e.call(http.MethodGet, "/stub-zones/corp.lantern", "")
 	require.Equal(t, http.StatusOK, status, body)

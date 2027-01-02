@@ -94,7 +94,7 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 
-	writeFile(t, extraConfig, "server:\n  interface: 127.0.0.1\n  module-config: \"iterator\"\n"+
+	writeFile(t, extraConfig, "server:\n  interface: 127.0.0.1\n  interface: ::1\n  module-config: \"iterator\"\n"+
 		"  do-not-query-localhost: no\n  use-syslog: no\n", 0o644)
 
 	uid, _ := account(t, "unbound-manager")

@@ -19,7 +19,7 @@ func toAccessControlRule(rule conf.AccessControlRule) accessControlRule {
 }
 
 func (h *handler) listAccessControlRules(http.ResponseWriter, *http.Request) (response, error) {
-	rules, err := h.settings.AccessControlRules()
+	rules, err := h.manager.AccessControlRules()
 	if err != nil {
 		return response{}, err
 	}
@@ -40,7 +40,7 @@ func (h *handler) readAccessControlRule(_ http.ResponseWriter, r *http.Request) 
 		return response{}, invalid
 	}
 
-	rule, err := h.settings.FindAccessControlRule(network)
+	rule, err := h.manager.FindAccessControlRule(network)
 	if err != nil {
 		return response{entry: network.String()}, err
 	}
@@ -60,12 +60,12 @@ func (h *handler) createAccessControlRule(w http.ResponseWriter, r *http.Request
 		rule.Action = invalid.action(fields["action"])
 	}
 
+	entry := rule.Network.String()
 	if invalid != nil {
-		return response{}, invalid
+		return response{entry: entry}, invalid
 	}
 
-	entry := rule.Network.String()
-	if err := h.settings.CreateAccessControlRule(r.Context(), rule); err != nil {
+	if err := h.manager.CreateAccessControlRule(r.Context(), rule); err != nil {
 		return response{entry: entry}, err
 	}
 
@@ -91,10 +91,10 @@ func (h *handler) updateAccessControlRule(w http.ResponseWriter, r *http.Request
 	}
 
 	if invalid != nil {
-		return response{}, invalid
+		return response{entry: rule.Network.String()}, invalid
 	}
 
-	if err := h.settings.UpdateAccessControlRule(r.Context(), rule); err != nil {
+	if err := h.manager.UpdateAccessControlRule(r.Context(), rule); err != nil {
 		return response{entry: rule.Network.String()}, err
 	}
 
@@ -109,20 +109,21 @@ func (h *handler) deleteAccessControlRule(_ http.ResponseWriter, r *http.Request
 		return response{}, invalid
 	}
 
-	if err := h.settings.DeleteAccessControlRule(r.Context(), network); err != nil {
+	if err := h.manager.DeleteAccessControlRule(r.Context(), network); err != nil {
 		return response{entry: network.String()}, err
 	}
 
 	return response{status: http.StatusNoContent, entry: network.String()}, nil
 }
 
-// pathNetwork reads the network that a path splits into its address and prefix length.
+// pathNetwork reads the network that a path splits into its address and prefix length. It is empty
+// when either is invalid.
 func (in *invalidInput) pathNetwork(r *http.Request) conf.Network {
 	// Stands in for a bad address, so that the prefix length is still checked.
 	host := "::"
 
-	address, err := conf.ParseAddress(r.PathValue("address"))
-	if err != nil {
+	address, addressErr := conf.ParseAddress(r.PathValue("address"))
+	if addressErr != nil {
 		in.add("address", "Not an IP address.")
 	} else {
 		host = address.String()
@@ -131,6 +132,10 @@ func (in *invalidInput) pathNetwork(r *http.Request) conf.Network {
 	network, err := conf.ParseNetwork(host + "/" + r.PathValue("prefixLength"))
 	if err != nil {
 		in.add("prefixLength", "Not a prefix length for the address.")
+	}
+
+	if addressErr != nil {
+		return conf.Network{}
 	}
 
 	return network

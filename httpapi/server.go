@@ -15,8 +15,8 @@ import (
 
 const basePath = "/api/v1"
 
-// Settings is the part of unbound.Manager that the handlers call.
-type Settings interface {
+// Manager is the part of unbound.Manager that the handlers call.
+type Manager interface {
 	AccessControlRules() ([]conf.AccessControlRule, error)
 	FindAccessControlRule(network conf.Network) (conf.AccessControlRule, error)
 	CreateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error
@@ -39,18 +39,18 @@ type response struct {
 }
 
 type handler struct {
-	settings Settings
+	manager  Manager
 	verifier *Verifier
 	log      *slog.Logger
 }
 
 // New returns the API's handler. A nil log means slog.Default().
-func New(settings Settings, verifier *Verifier, log *slog.Logger) http.Handler {
+func New(manager Manager, verifier *Verifier, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 
-	h := &handler{settings: settings, verifier: verifier, log: log}
+	h := &handler{manager: manager, verifier: verifier, log: log}
 	mux := http.NewServeMux()
 
 	route := func(pattern, operation, scope string, serve func(http.ResponseWriter, *http.Request) (response, error)) {
@@ -59,13 +59,13 @@ func New(settings Settings, verifier *Verifier, log *slog.Logger) http.Handler {
 		})
 	}
 
-	const collection, item = basePath + "/stub-zones", basePath + "/stub-zones/{zoneName}"
+	const zone = stubZonesPath + "/{zoneName}"
 
-	route("GET "+collection, "listStubZones", scopeRead, h.listStubZones)
-	route("POST "+collection, "createStubZone", scopeWrite, h.createStubZone)
-	route("GET "+item, "readStubZone", scopeRead, h.readStubZone)
-	route("PUT "+item, "updateStubZone", scopeWrite, h.updateStubZone)
-	route("DELETE "+item, "deleteStubZone", scopeWrite, h.deleteStubZone)
+	route("GET "+stubZonesPath, "listStubZones", scopeRead, h.listStubZones)
+	route("POST "+stubZonesPath, "createStubZone", scopeWrite, h.createStubZone)
+	route("GET "+zone, "readStubZone", scopeRead, h.readStubZone)
+	route("PUT "+zone, "updateStubZone", scopeWrite, h.updateStubZone)
+	route("DELETE "+zone, "deleteStubZone", scopeWrite, h.deleteStubZone)
 
 	const rule = accessControlPath + "/{address}/{prefixLength}"
 

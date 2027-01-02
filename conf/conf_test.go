@@ -135,6 +135,10 @@ func TestParseNetwork(t *testing.T) {
 		{name: "everything", input: "0.0.0.0/0", want: "0.0.0.0/0"},
 		{name: "everything over IPv6", input: "::/0", want: "::/0"},
 		{name: "IPv4-mapped", input: "::FFFF:C000:201/120", want: "::ffff:192.0.2.0/120"},
+		{
+			name:  "longest",
+			input: "0000:0000:0000:0000:0000:ffff:192.168.100.100/128", want: "::ffff:192.168.100.100/128",
+		},
 		{name: "IPv4 length too long", input: "10.0.0.0/33"},
 		{name: "IPv6 length too long", input: "::/129"},
 		{name: "leading zero in the length", input: "10.0.0.0/08"},

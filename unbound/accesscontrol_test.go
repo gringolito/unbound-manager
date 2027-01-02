@@ -1,6 +1,7 @@
 package unbound_test
 
 import (
+	"cmp"
 	"maps"
 	"path/filepath"
 	"testing"
@@ -186,9 +187,26 @@ func TestChangesKeepTheOtherKind(t *testing.T) {
 
 	tests := []struct {
 		name   string
+		file   string
 		change func(*testing.T, fixture) error
 		want   string
 	}{
+		{
+			name: "create a rule beside a zone",
+			file: "access-control.conf",
+			change: func(t *testing.T, f fixture) error {
+				return f.manager.CreateAccessControlRule(t.Context(), rule(t, "192.0.2.0/24", "deny"))
+			},
+			want: written + rules + "  access-control: 192.0.2.0/24 deny\n" + zone,
+		},
+		{
+			name: "create a zone beside a rule",
+			file: "stub-zones.conf",
+			change: func(t *testing.T, f fixture) error {
+				return f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
+			},
+			want: written + rules + zone + "stub-zone:\n  name: \"corp.lantern\"\n  stub-addr: 192.0.2.2\n",
+		},
 		{
 			name: "change the rule",
 			change: func(t *testing.T, f fixture) error {
@@ -216,11 +234,12 @@ func TestChangesKeepTheOtherKind(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			f := setup(t, map[string]string{"hand.conf": hand})
+			file := cmp.Or(tt.file, "hand.conf")
+			f := setup(t, map[string]string{file: hand})
 
 			require.NoError(t, tt.change(t, f))
 
-			assert.Equal(t, map[string]string{"hand.conf": tt.want}, f.contents(t))
+			assert.Equal(t, map[string]string{file: tt.want}, f.contents(t))
 		})
 	}
 }

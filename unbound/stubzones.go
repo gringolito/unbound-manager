@@ -16,7 +16,7 @@ var stubZones = entries[conf.StubZone, conf.Name]{
 
 func (m *Manager) StubZones() ([]conf.StubZone, error) { return stubZones.all(m) }
 
-func (m *Manager) FindStubZone(name conf.Name) (conf.StubZone, error) { return stubZones.get(m, name) }
+func (m *Manager) FindStubZone(name conf.Name) (conf.StubZone, error) { return stubZones.find(m, name) }
 
 func (m *Manager) CreateStubZone(ctx context.Context, zone conf.StubZone) error {
 	return stubZones.create(ctx, m, zone)

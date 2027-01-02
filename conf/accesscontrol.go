@@ -97,7 +97,13 @@ func declaredLength(s string, limit int) (int, bool) {
 	return n, !negative
 }
 
-func (n Network) String() string { return n.prefix.String() }
+func (n Network) String() string {
+	if !n.prefix.IsValid() {
+		return ""
+	}
+
+	return n.prefix.String()
+}
 
 // Action is what Unbound does with a client's queries. Only ParseAction makes a non-empty one.
 type Action struct{ action string }
