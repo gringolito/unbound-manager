@@ -21,7 +21,7 @@ func TestSimultaneousChanges(t *testing.T) {
 	startStub(t, firstStub, firstAnswer)
 	e.startService()
 
-	token := e.token("unbound:write")
+	token := e.token()
 	statuses := make([]int, 10)
 	bodies := make([]string, len(statuses))
 	errs := make([]error, len(statuses))
@@ -80,7 +80,7 @@ func TestServiceKilledDuringAChange(t *testing.T) {
 			writeFile(t, arm, "", 0o644)
 
 			_, _, err := e.send(http.MethodPut, "/stub-zones/corp.lantern", `{"addresses":["127.0.0.3"]}`,
-				e.token("unbound:write"))
+				e.token())
 			require.Error(t, err, "the service was killed")
 
 			select {

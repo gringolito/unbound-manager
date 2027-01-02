@@ -4,7 +4,7 @@ A small HTTPS API for changing specific settings of an [Unbound](https://nlnetla
 
 The API is defined in [api/openapi.yaml](api/openapi.yaml), and the requirements are in the
 [open epics](https://github.com/gringolito/unbound-manager/issues?q=is%3Aissue+label%3Atype%3Aepic).
-The service manages stub zones so far, and there is no package yet.
+The service manages stub zones and access control rules so far, and there is no package yet.
 
 ## Where the settings are kept
 
@@ -28,13 +28,20 @@ include-toplevel: "/etc/unbound/unbound-manager.d/*.conf"
 
 The line has to be in that file itself. The service refuses to start without it.
 
-The service reads the rest of Unbound's configuration to refuse a zone that is already declared
-there. Make every file and directory that it includes readable by the user that runs the service.
-Otherwise creating or changing a zone fails, and the error names the file.
+The service reads the rest of Unbound's configuration to refuse a zone or access control rule that
+is already declared there. Make every file and directory that it includes readable by the user that
+runs the service. Otherwise creating or changing one fails, and the error names the file.
 
-You can edit the files in the directory by hand. They must be readable by everyone (mode 644), may
-hold only stub zones with `name` and `stub-addr`, and a change through the API rewrites the file
-that holds the zone, without its comments.
+You can edit the files in the directory by hand. They must be readable by everyone (mode 644), and a
+change through the API rewrites the file that holds the entry, without its comments. A file may hold
+only:
+
+- `stub-zone:` clauses with `name` and `stub-addr`;
+- `server:` clauses with `access-control`.
+
+The service applies access control rules as they are requested, including one that stops a client,
+or the resolver's own host, from querying Unbound. Check that the rules you send leave your clients
+in. The service itself keeps working, because it talks to Unbound through `unbound-control`.
 
 ## How changes are applied
 

@@ -347,11 +347,11 @@ func foreignFiles(t *testing.T) map[string]string {
 	return files
 }
 
-func (e *env) token(scope string) string {
+func (e *env) token() string {
 	e.t.Helper()
 
 	token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"sub": "ci-runner", "scope": scope, "exp": time.Now().Add(time.Hour).Unix(),
+		"sub": "ci-runner", "scope": "unbound:write", "exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString(e.key)
 	require.NoError(e.t, err)
 
@@ -361,7 +361,7 @@ func (e *env) token(scope string) string {
 func (e *env) call(method, path, body string) (int, string) {
 	e.t.Helper()
 
-	status, data, err := e.send(method, path, body, e.token("unbound:write"))
+	status, data, err := e.send(method, path, body, e.token())
 	require.NoError(e.t, err)
 
 	return status, data

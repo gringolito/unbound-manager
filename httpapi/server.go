@@ -15,8 +15,14 @@ import (
 
 const basePath = "/api/v1"
 
-// Zones is the part of unbound.Manager that the handlers call.
-type Zones interface {
+// Settings is the part of unbound.Manager that the handlers call.
+type Settings interface {
+	AccessControlRules() ([]conf.AccessControlRule, error)
+	FindAccessControlRule(network conf.Network) (conf.AccessControlRule, error)
+	CreateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error
+	UpdateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error
+	DeleteAccessControlRule(ctx context.Context, network conf.Network) error
+
 	StubZones() ([]conf.StubZone, error)
 	FindStubZone(name conf.Name) (conf.StubZone, error)
 	CreateStubZone(ctx context.Context, zone conf.StubZone) error
@@ -33,18 +39,18 @@ type response struct {
 }
 
 type handler struct {
-	zones    Zones
+	settings Settings
 	verifier *Verifier
 	log      *slog.Logger
 }
 
 // New returns the API's handler. A nil log means slog.Default().
-func New(zones Zones, verifier *Verifier, log *slog.Logger) http.Handler {
+func New(settings Settings, verifier *Verifier, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 
-	h := &handler{zones: zones, verifier: verifier, log: log}
+	h := &handler{settings: settings, verifier: verifier, log: log}
 	mux := http.NewServeMux()
 
 	route := func(pattern, operation, scope string, serve func(http.ResponseWriter, *http.Request) (response, error)) {
@@ -60,6 +66,14 @@ func New(zones Zones, verifier *Verifier, log *slog.Logger) http.Handler {
 	route("GET "+item, "readStubZone", scopeRead, h.readStubZone)
 	route("PUT "+item, "updateStubZone", scopeWrite, h.updateStubZone)
 	route("DELETE "+item, "deleteStubZone", scopeWrite, h.deleteStubZone)
+
+	const rule = accessControlPath + "/{address}/{prefixLength}"
+
+	route("GET "+accessControlPath, "listAccessControlRules", scopeRead, h.listAccessControlRules)
+	route("POST "+accessControlPath, "createAccessControlRule", scopeWrite, h.createAccessControlRule)
+	route("GET "+rule, "readAccessControlRule", scopeRead, h.readAccessControlRule)
+	route("PUT "+rule, "updateAccessControlRule", scopeWrite, h.updateAccessControlRule)
+	route("DELETE "+rule, "deleteAccessControlRule", scopeWrite, h.deleteAccessControlRule)
 
 	return mux
 }
