@@ -42,6 +42,11 @@ var errIncludeDepth = errors.New("included files form a cycle or nest too deeply
 
 const maxIncludeDepth = 100
 
+const (
+	serverClause   = "server"
+	stubZoneClause = "stub-zone"
+)
+
 // Walk calls visit for each setting of the configuration at path and of every file it includes, in
 // the order Unbound reads them. It follows Unbound's lexer: line breaks mean nothing, an include
 // can stand anywhere, and include-toplevel ends the clause. visit runs before the includes that
@@ -133,7 +138,7 @@ func (w *walker) keyword(path, s string) (include, rest string, err error) {
 	switch key {
 	case "include", includeKey:
 		return key, rest, nil
-	case "server", "stub-zone", "forward-zone", "auth-zone", "view", "rpz", "python", "dynlib",
+	case serverClause, stubZoneClause, "forward-zone", "auth-zone", "view", "rpz", "python", "dynlib",
 		"remote-control", "cachedb", "ipset", "dnscrypt", "dnstap":
 		w.statement.Clause = key
 		w.statement.Block++

@@ -15,8 +15,14 @@ import (
 
 const basePath = "/api/v1"
 
-// Zones is the part of unbound.Manager that the handlers call.
-type Zones interface {
+// Manager is the part of unbound.Manager that the handlers call.
+type Manager interface {
+	AccessControlRules() ([]conf.AccessControlRule, error)
+	FindAccessControlRule(network conf.Network) (conf.AccessControlRule, error)
+	CreateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error
+	UpdateAccessControlRule(ctx context.Context, rule conf.AccessControlRule) error
+	DeleteAccessControlRule(ctx context.Context, network conf.Network) error
+
 	StubZones() ([]conf.StubZone, error)
 	FindStubZone(name conf.Name) (conf.StubZone, error)
 	CreateStubZone(ctx context.Context, zone conf.StubZone) error
@@ -33,18 +39,18 @@ type response struct {
 }
 
 type handler struct {
-	zones    Zones
+	manager  Manager
 	verifier *Verifier
 	log      *slog.Logger
 }
 
 // New returns the API's handler. A nil log means slog.Default().
-func New(zones Zones, verifier *Verifier, log *slog.Logger) http.Handler {
+func New(manager Manager, verifier *Verifier, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 
-	h := &handler{zones: zones, verifier: verifier, log: log}
+	h := &handler{manager: manager, verifier: verifier, log: log}
 	mux := http.NewServeMux()
 
 	route := func(pattern, operation, scope string, serve func(http.ResponseWriter, *http.Request) (response, error)) {
@@ -53,13 +59,21 @@ func New(zones Zones, verifier *Verifier, log *slog.Logger) http.Handler {
 		})
 	}
 
-	const collection, item = basePath + "/stub-zones", basePath + "/stub-zones/{zoneName}"
+	const zone = stubZonesPath + "/{zoneName}"
 
-	route("GET "+collection, "listStubZones", scopeRead, h.listStubZones)
-	route("POST "+collection, "createStubZone", scopeWrite, h.createStubZone)
-	route("GET "+item, "readStubZone", scopeRead, h.readStubZone)
-	route("PUT "+item, "updateStubZone", scopeWrite, h.updateStubZone)
-	route("DELETE "+item, "deleteStubZone", scopeWrite, h.deleteStubZone)
+	route("GET "+stubZonesPath, "listStubZones", scopeRead, h.listStubZones)
+	route("POST "+stubZonesPath, "createStubZone", scopeWrite, h.createStubZone)
+	route("GET "+zone, "readStubZone", scopeRead, h.readStubZone)
+	route("PUT "+zone, "updateStubZone", scopeWrite, h.updateStubZone)
+	route("DELETE "+zone, "deleteStubZone", scopeWrite, h.deleteStubZone)
+
+	const rule = accessControlPath + "/{address}/{prefixLength}"
+
+	route("GET "+accessControlPath, "listAccessControlRules", scopeRead, h.listAccessControlRules)
+	route("POST "+accessControlPath, "createAccessControlRule", scopeWrite, h.createAccessControlRule)
+	route("GET "+rule, "readAccessControlRule", scopeRead, h.readAccessControlRule)
+	route("PUT "+rule, "updateAccessControlRule", scopeWrite, h.updateAccessControlRule)
+	route("DELETE "+rule, "deleteAccessControlRule", scopeWrite, h.deleteAccessControlRule)
 
 	return mux
 }

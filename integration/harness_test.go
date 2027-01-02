@@ -94,7 +94,7 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 
-	writeFile(t, extraConfig, "server:\n  interface: 127.0.0.1\n  module-config: \"iterator\"\n"+
+	writeFile(t, extraConfig, "server:\n  interface: 127.0.0.1\n  interface: ::1\n  module-config: \"iterator\"\n"+
 		"  do-not-query-localhost: no\n  use-syslog: no\n", 0o644)
 
 	uid, _ := account(t, "unbound-manager")
@@ -347,11 +347,11 @@ func foreignFiles(t *testing.T) map[string]string {
 	return files
 }
 
-func (e *env) token(scope string) string {
+func (e *env) token() string {
 	e.t.Helper()
 
 	token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"sub": "ci-runner", "scope": scope, "exp": time.Now().Add(time.Hour).Unix(),
+		"sub": "ci-runner", "scope": "unbound:write", "exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString(e.key)
 	require.NoError(e.t, err)
 
@@ -361,7 +361,7 @@ func (e *env) token(scope string) string {
 func (e *env) call(method, path, body string) (int, string) {
 	e.t.Helper()
 
-	status, data, err := e.send(method, path, body, e.token("unbound:write"))
+	status, data, err := e.send(method, path, body, e.token())
 	require.NoError(e.t, err)
 
 	return status, data

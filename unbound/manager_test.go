@@ -215,7 +215,7 @@ func TestChangesThatNeverReachUnbound(t *testing.T) {
 		},
 		{
 			name:  "a file that can't be parsed",
-			files: map[string]string{"lab.conf": labFile, "broken.conf": "server:\n"},
+			files: map[string]string{"lab.conf": labFile, "broken.conf": "server:\n  verbosity: 1\n"},
 			change: func(t *testing.T, f fixture) error {
 				return f.manager.CreateStubZone(t.Context(), stubZone(t, "corp.lantern", "192.0.2.2"))
 			},
@@ -330,7 +330,7 @@ func TestChangesKeepTheOtherZones(t *testing.T) {
 func TestReads(t *testing.T) {
 	t.Parallel()
 
-	f := setup(t, map[string]string{"lab.conf": labFile, "stub-zones.conf": twoZones, ".hidden.conf": "server:\n"})
+	f := setup(t, map[string]string{"lab.conf": labFile, "stub-zones.conf": twoZones, ".hidden.conf": "server:\n  verbosity: 1\n"})
 
 	zones, err := f.manager.StubZones()
 	require.NoError(t, err)

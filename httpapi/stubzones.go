@@ -3,17 +3,13 @@ package httpapi
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"io"
-	"maps"
 	"net/http"
-	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/gringolito/unbound-manager/conf"
 )
 
-const maxBodyBytes = 64 << 10
+const stubZonesPath = basePath + "/stub-zones"
 
 type stubZone struct {
 	Name      string   `json:"name"`
@@ -30,7 +26,7 @@ func toStubZone(zone conf.StubZone) stubZone {
 }
 
 func (h *handler) listStubZones(http.ResponseWriter, *http.Request) (response, error) {
-	zones, err := h.zones.StubZones()
+	zones, err := h.manager.StubZones()
 	if err != nil {
 		return response{}, err
 	}
@@ -51,7 +47,7 @@ func (h *handler) readStubZone(_ http.ResponseWriter, r *http.Request) (response
 		return response{}, invalid
 	}
 
-	zone, err := h.zones.FindStubZone(name)
+	zone, err := h.manager.FindStubZone(name)
 	if err != nil {
 		return response{entry: name.String()}, err
 	}
@@ -75,13 +71,13 @@ func (h *handler) createStubZone(w http.ResponseWriter, r *http.Request) (respon
 		return response{entry: zone.Name.String()}, invalid
 	}
 
-	if err := h.zones.CreateStubZone(r.Context(), zone); err != nil {
+	if err := h.manager.CreateStubZone(r.Context(), zone); err != nil {
 		return response{entry: zone.Name.String()}, err
 	}
 
 	return response{
 		status:   http.StatusCreated,
-		location: basePath + "/stub-zones/" + zone.Name.String(),
+		location: stubZonesPath + "/" + zone.Name.String(),
 		body:     toStubZone(zone),
 		entry:    zone.Name.String(),
 	}, nil
@@ -104,7 +100,7 @@ func (h *handler) updateStubZone(w http.ResponseWriter, r *http.Request) (respon
 		return response{entry: zone.Name.String()}, invalid
 	}
 
-	if err := h.zones.UpdateStubZone(r.Context(), zone); err != nil {
+	if err := h.manager.UpdateStubZone(r.Context(), zone); err != nil {
 		return response{entry: zone.Name.String()}, err
 	}
 
@@ -119,15 +115,11 @@ func (h *handler) deleteStubZone(_ http.ResponseWriter, r *http.Request) (respon
 		return response{}, invalid
 	}
 
-	if err := h.zones.DeleteStubZone(r.Context(), name); err != nil {
+	if err := h.manager.DeleteStubZone(r.Context(), name); err != nil {
 		return response{entry: name.String()}, err
 	}
 
 	return response{status: http.StatusNoContent, entry: name.String()}, nil
-}
-
-func (in *invalidInput) add(field, message string) {
-	*in = append(*in, inputError{Field: field, Message: message})
 }
 
 func (in *invalidInput) pathName(r *http.Request) conf.Name {
@@ -137,44 +129,6 @@ func (in *invalidInput) pathName(r *http.Request) conf.Name {
 	}
 
 	return name
-}
-
-// object reads a JSON object body and reports the fields that aren't in known. It returns nil when
-// the body isn't an object.
-func (in *invalidInput) object(w http.ResponseWriter, r *http.Request, known ...string) map[string]jsontext.Value {
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		in.add("", "The body is too large or incomplete.")
-
-		return nil
-	}
-
-	var fields map[string]jsontext.Value
-	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
-		in.add("", "The body isn't a JSON object with distinct fields.")
-
-		return nil
-	}
-
-	escape := strings.NewReplacer("~", "~0", "/", "~1", "\r", " ", "\n", " ")
-
-	for _, field := range slices.Sorted(maps.Keys(fields)) {
-		if !slices.Contains(known, field) {
-			in.add("/"+escape.Replace(field), "Unknown field.")
-		}
-	}
-
-	return fields
-}
-
-func jsonString(value jsontext.Value) (string, bool) {
-	if value.Kind() != jsontext.KindString {
-		return "", false
-	}
-
-	var s string
-
-	return s, json.Unmarshal(value, &s) == nil
 }
 
 func (in *invalidInput) name(value jsontext.Value) conf.Name {

@@ -25,8 +25,12 @@ func ReplaceInclude(main []byte, dir string, files []string) ([]byte, error) {
 	found := false
 
 	for i, line := range lines {
-		key, value, err := splitLine(line)
-		if err != nil || key != includeKey || value != pattern {
+		key, rest, err := splitKey(line)
+		if err != nil || key != includeKey {
+			continue
+		}
+
+		if value, err := lastValue(rest); err != nil || value != pattern {
 			continue
 		}
 

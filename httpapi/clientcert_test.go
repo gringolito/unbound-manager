@@ -162,7 +162,7 @@ func TestClientCertificateRefused(t *testing.T) {
 			a, _, err := createZone(t, r.content, tt.client, "unbound:write")
 
 			require.ErrorContains(t, err, "remote error: tls:")
-			assert.Empty(t, a.zones.changes)
+			assert.Empty(t, a.manager.changes)
 		})
 	}
 }

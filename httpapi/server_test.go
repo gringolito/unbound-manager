@@ -35,16 +35,17 @@ import (
 	"github.com/gringolito/unbound-manager/unbound"
 )
 
-// zones is a fake that answers with a fixed error, or holds one zone.
-type zones struct {
+// manager is a fake that answers with a fixed error, or holds one zone and one rule.
+type manager struct {
 	err     error
 	stored  []conf.StubZone
+	rules   []conf.AccessControlRule
 	changes []string
 }
 
-func (z *zones) StubZones() ([]conf.StubZone, error) { return z.stored, z.err }
+func (z *manager) StubZones() ([]conf.StubZone, error) { return z.stored, z.err }
 
-func (z *zones) FindStubZone(conf.Name) (conf.StubZone, error) {
+func (z *manager) FindStubZone(conf.Name) (conf.StubZone, error) {
 	if z.err != nil {
 		return conf.StubZone{}, z.err
 	}
@@ -52,7 +53,7 @@ func (z *zones) FindStubZone(conf.Name) (conf.StubZone, error) {
 	return z.stored[0], nil
 }
 
-func (z *zones) record(change string, zone conf.StubZone) error {
+func (z *manager) record(change string, zone conf.StubZone) error {
 	if z.err != nil {
 		return z.err
 	}
@@ -66,16 +67,48 @@ func (z *zones) record(change string, zone conf.StubZone) error {
 	return nil
 }
 
-func (z *zones) CreateStubZone(_ context.Context, zone conf.StubZone) error {
+func (z *manager) CreateStubZone(_ context.Context, zone conf.StubZone) error {
 	return z.record("create "+zone.Name.String(), zone)
 }
 
-func (z *zones) UpdateStubZone(_ context.Context, zone conf.StubZone) error {
+func (z *manager) UpdateStubZone(_ context.Context, zone conf.StubZone) error {
 	return z.record("update "+zone.Name.String(), zone)
 }
 
-func (z *zones) DeleteStubZone(_ context.Context, name conf.Name) error {
+func (z *manager) DeleteStubZone(_ context.Context, name conf.Name) error {
 	return z.record("delete "+name.String(), conf.StubZone{})
+}
+
+func (z *manager) AccessControlRules() ([]conf.AccessControlRule, error) { return z.rules, z.err }
+
+func (z *manager) FindAccessControlRule(conf.Network) (conf.AccessControlRule, error) {
+	if z.err != nil {
+		return conf.AccessControlRule{}, z.err
+	}
+
+	return z.rules[0], nil
+}
+
+func (z *manager) recordRule(change string) error {
+	if z.err != nil {
+		return z.err
+	}
+
+	z.changes = append(z.changes, change)
+
+	return nil
+}
+
+func (z *manager) CreateAccessControlRule(_ context.Context, rule conf.AccessControlRule) error {
+	return z.recordRule("create " + rule.Network.String() + " " + rule.Action.String())
+}
+
+func (z *manager) UpdateAccessControlRule(_ context.Context, rule conf.AccessControlRule) error {
+	return z.recordRule("update " + rule.Network.String() + " " + rule.Action.String())
+}
+
+func (z *manager) DeleteAccessControlRule(_ context.Context, network conf.Network) error {
+	return z.recordRule("delete " + network.String())
 }
 
 func publicPEM(t *testing.T, key crypto.PublicKey) []byte {
@@ -89,7 +122,7 @@ func publicPEM(t *testing.T, key crypto.PublicKey) []byte {
 
 type api struct {
 	handler http.Handler
-	zones   *zones
+	manager *manager
 	logs    *bytes.Buffer
 	key     *ecdsa.PrivateKey
 	router  routers.Router
@@ -117,11 +150,19 @@ func setup(t *testing.T) api {
 	address, err := conf.ParseAddress("192.0.2.53")
 	require.NoError(t, err)
 
-	z := &zones{stored: []conf.StubZone{{Name: name, Addresses: []conf.Address{address}}}}
+	network, err := conf.ParseNetwork("192.168.0.0/16")
+	require.NoError(t, err)
+	action, err := conf.ParseAction("allow")
+	require.NoError(t, err)
+
+	z := &manager{
+		stored: []conf.StubZone{{Name: name, Addresses: []conf.Address{address}}},
+		rules:  []conf.AccessControlRule{{Network: network, Action: action}},
+	}
 	logs := &bytes.Buffer{}
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	return api{handler: httpapi.New(z, verifier, log), zones: z, logs: logs, key: key, router: router}
+	return api{handler: httpapi.New(z, verifier, log), manager: z, logs: logs, key: key, router: router}
 }
 
 func sign(t *testing.T, method jwt.SigningMethod, key any, claims jwt.MapClaims) string {
@@ -235,6 +276,40 @@ func TestOperations(t *testing.T) {
 			name: "delete", method: "DELETE", path: "/stub-zones/corp.example.net.", scope: "unbound:write",
 			status: 204, changes: []string{"delete corp.example.net"},
 		},
+		{
+			name: "list rules", method: "GET", path: "/access-control-rules", scope: "unbound:read", status: 200,
+			want: `[{"network":"192.168.0.0/16","action":"allow"}]`,
+		},
+		{
+			name: "read a rule with host bits", method: "GET", path: "/access-control-rules/192.168.9.9/16",
+			scope: "unbound:read", status: 200, want: `{"network":"192.168.0.0/16","action":"allow"}`,
+			entry: "192.168.0.0/16",
+		},
+		{
+			name: "create a rule", method: "POST", path: "/access-control-rules", scope: "unbound:write",
+			body:     `{"network":"2001:DB8:0::1/32","action":"refuse_non_local"}`,
+			status:   201,
+			want:     `{"network":"2001:db8::/32","action":"refuse_non_local"}`,
+			location: "/api/v1/access-control-rules/2001:db8::/32",
+			changes:  []string{"create 2001:db8::/32 refuse_non_local"},
+			entry:    "2001:db8::/32",
+		},
+		{
+			name: "create a rule for one host", method: "POST", path: "/access-control-rules", scope: "unbound:write",
+			body: `{"network":"192.0.2.1","action":"deny"}`, status: 201,
+			want:     `{"network":"192.0.2.1/32","action":"deny"}`,
+			location: "/api/v1/access-control-rules/192.0.2.1/32",
+			changes:  []string{"create 192.0.2.1/32 deny"},
+		},
+		{
+			name: "update a rule", method: "PUT", path: "/access-control-rules/::/0", scope: "unbound:write",
+			body: `{"action":"deny"}`, status: 200, want: `{"network":"::/0","action":"deny"}`,
+			changes: []string{"update ::/0 deny"}, entry: "::/0",
+		},
+		{
+			name: "delete a rule", method: "DELETE", path: "/access-control-rules/2001:DB8:0:0::1/128",
+			scope: "unbound:write", status: 204, changes: []string{"delete 2001:db8::1/128"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -248,7 +323,7 @@ func TestOperations(t *testing.T) {
 
 			assert.Equal(t, tt.status, response.Code)
 			assert.Equal(t, tt.location, response.Header().Get("Location"))
-			assert.Equal(t, tt.changes, a.zones.changes)
+			assert.Equal(t, tt.changes, a.manager.changes)
 			assert.NotContains(t, a.logs.String(), token)
 
 			if tt.entry != "" {
@@ -339,7 +414,7 @@ func TestRejectedTokens(t *testing.T) {
 
 			assert.Equal(t, http.StatusUnauthorized, response.Code)
 			assert.Equal(t, "unauthenticated", decode(t, body).Code)
-			assert.Empty(t, a.zones.changes)
+			assert.Empty(t, a.manager.changes)
 
 			if token != "" {
 				assert.NotContains(t, a.logs.String(), token)
@@ -358,6 +433,11 @@ func TestMissingScope(t *testing.T) {
 		{name: "delete with read", method: "DELETE", path: "/stub-zones/a", scope: "unbound:read", want: "unbound:write"},
 		{name: "list with none", method: "GET", path: "/stub-zones", scope: "", want: "unbound:read"},
 		{name: "read with another", method: "GET", path: "/stub-zones/a", scope: "unbound:readonly", want: "unbound:read"},
+		{name: "create a rule with read", method: "POST", path: "/access-control-rules", scope: "unbound:read", body: `{}`, want: "unbound:write"},
+		{name: "update a rule with read", method: "PUT", path: "/access-control-rules/10.0.0.0/8", scope: "unbound:read", body: `{}`, want: "unbound:write"},
+		{name: "delete a rule with read", method: "DELETE", path: "/access-control-rules/10.0.0.0/8", scope: "unbound:read", want: "unbound:write"},
+		{name: "list rules with none", method: "GET", path: "/access-control-rules", scope: "", want: "unbound:read"},
+		{name: "read a rule with none", method: "GET", path: "/access-control-rules/10.0.0.0/8", scope: "", want: "unbound:read"},
 	}
 
 	for _, tt := range tests {
@@ -373,7 +453,7 @@ func TestMissingScope(t *testing.T) {
 			assert.Equal(t, "missing_scope", p.Code)
 			assert.Equal(t, tt.want, p.Scope)
 			assert.Contains(t, p.Detail, tt.want)
-			assert.Empty(t, a.zones.changes)
+			assert.Empty(t, a.manager.changes)
 		})
 	}
 }
@@ -428,7 +508,120 @@ func TestInvalidInput(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.fields, fields)
-			assert.Empty(t, a.zones.changes)
+			assert.Empty(t, a.manager.changes)
+		})
+	}
+}
+
+func TestInvalidRuleInput(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, method, path, body string
+		fields                   []string
+		// entry is the network that the log names, when the request has a valid one.
+		entry string
+	}{
+		{name: "line break in the network", method: "POST", body: `{"network":"10.0.0.0/8\n","action":"allow"}`, fields: []string{"/network"}},
+		{name: "a second value in the network", method: "POST", body: `{"network":"10.0.0.0/8 allow","action":"deny"}`, fields: []string{"/network"}},
+		{name: "line break in the action", method: "POST", body: `{"network":"10.0.0.0/8","action":"allow\nserver:"}`, fields: []string{"/action"}, entry: "10.0.0.0/8"},
+		{name: "zone identifier", method: "POST", body: `{"network":"fe80::1%eth0","action":"allow"}`, fields: []string{"/network"}},
+		{name: "no fields", method: "POST", body: `{}`, fields: []string{"/network", "/action"}},
+		{name: "wrong types", method: "POST", body: `{"network":8,"action":["allow"]}`, fields: []string{"/network", "/action"}},
+		{name: "unknown field", method: "POST", body: `{"network":"10.0.0.0/8","action":"allow","tag":"a"}`, fields: []string{"/tag"}, entry: "10.0.0.0/8"},
+		{name: "not an object", method: "POST", body: `[]`, fields: []string{""}},
+		{name: "change the network", method: "PUT", path: "/10.0.0.0/8", body: `{"network":"10.0.0.0/8","action":"allow"}`, fields: []string{"/network"}, entry: "10.0.0.0/8"},
+		{name: "path and body", method: "PUT", path: "/a/b", body: `{}`, fields: []string{"address", "prefixLength", "/action"}},
+		{name: "bad address with a valid length", method: "PUT", path: "/a/8", body: `{"action":"deny"}`, fields: []string{"address"}},
+		{name: "prefix in the address", method: "GET", path: "/10.0.0.0%2F8/8", fields: []string{"address"}},
+		{name: "length too long for IPv4", method: "GET", path: "/10.0.0.0/33", fields: []string{"prefixLength"}},
+		{name: "length too long for IPv6", method: "DELETE", path: "/::/129", fields: []string{"prefixLength"}},
+		{name: "leading zero in the length", method: "DELETE", path: "/10.0.0.0/08", fields: []string{"prefixLength"}},
+		{name: "line break in the length", method: "DELETE", path: "/10.0.0.0/8%0A", fields: []string{"prefixLength"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+
+			// The specification doesn't match some of these paths, so call can't check the response.
+			request := httptest.NewRequestWithContext(t.Context(), tt.method,
+				"/api/v1/access-control-rules"+tt.path, strings.NewReader(tt.body))
+			request.Header.Set("Authorization", "Bearer "+a.token(t, "unbound:write"))
+
+			response := httptest.NewRecorder()
+			a.handler.ServeHTTP(response, request)
+
+			p := decode(t, response.Body.String())
+			assert.Equal(t, http.StatusBadRequest, response.Code)
+			assert.Equal(t, "invalid_input", p.Code)
+
+			fields := make([]string, len(p.Errors))
+			for i, e := range p.Errors {
+				fields[i] = e.Field
+			}
+
+			assert.Equal(t, tt.fields, fields)
+			assert.Empty(t, a.manager.changes)
+
+			if tt.entry == "" {
+				assert.NotContains(t, a.logs.String(), "entry=")
+				return
+			}
+
+			assert.Contains(t, a.logs.String(), "entry="+tt.entry+" ")
+		})
+	}
+}
+
+func TestRuleFailures(t *testing.T) {
+	t.Parallel()
+
+	const rule = "/access-control-rules/10.0.0.0/8"
+
+	tests := []struct {
+		name, method, path, body string
+		err                      error
+		status                   int
+		code                     string
+		// entry is the network that the log names. A list is about no one rule.
+		entry string
+	}{
+		{name: "read a missing rule", method: "GET", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
+		{name: "update a missing rule", method: "PUT", path: rule, body: `{"action":"deny"}`, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
+		{name: "delete a missing rule", method: "DELETE", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
+		{
+			name: "create an existing rule", method: "POST", path: "/access-control-rules",
+			body: `{"network":"10.0.0.0/8","action":"deny"}`, err: &unbound.ExistsError{File: "/etc/unbound/m/lab.conf"},
+			status: 409, code: "already_exists", entry: "10.0.0.0/8",
+		},
+		{name: "delete rejected", method: "DELETE", path: rule, err: &unbound.RejectedError{}, status: 422, code: "change_rejected", entry: "10.0.0.0/8"},
+		{
+			name: "list unreadable", method: "GET", path: "/access-control-rules",
+			err: &unbound.UnreadableError{File: "/etc/unbound/m/x.conf", Err: assert.AnError}, status: 500, code: "unreadable_configuration",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := setup(t)
+			a.manager.err = tt.err
+
+			response, body := a.call(t, tt.method, tt.path, a.token(t, "unbound:write"), tt.body)
+
+			assert.Equal(t, tt.status, response.Code)
+			assert.Equal(t, tt.code, decode(t, body).Code)
+
+			if tt.entry == "" {
+				assert.NotContains(t, a.logs.String(), "entry=")
+				return
+			}
+
+			assert.Contains(t, a.logs.String(), "entry="+tt.entry+" ")
 		})
 	}
 }
@@ -499,7 +692,7 @@ func TestFailures(t *testing.T) {
 			t.Parallel()
 
 			a := setup(t)
-			a.zones.err = tt.err
+			a.manager.err = tt.err
 
 			// A list can't answer 404, 409 or 422, so the status picks an operation that can.
 			method, path, body := cmp.Or(tt.method, "PUT"), "/stub-zones/a", `{"addresses":["192.0.2.1"]}`
@@ -554,7 +747,7 @@ func TestVerifierKeys(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer "+sign(t, tt.method, tt.private, claimsFor("unbound:read")))
 
 			recorder := httptest.NewRecorder()
-			httpapi.New(&zones{}, verifier, slog.New(slog.DiscardHandler)).ServeHTTP(recorder, request)
+			httpapi.New(&manager{}, verifier, slog.New(slog.DiscardHandler)).ServeHTTP(recorder, request)
 
 			assert.Equal(t, http.StatusOK, recorder.Code)
 			assert.JSONEq(t, "[]", recorder.Body.String())

@@ -44,8 +44,8 @@ info:
     leaves the other declaration. Server options differ: one that is declared elsewhere can still be
     set, unless that declaration overrides the API's value.
 
-    Creating or changing a stub zone searches every file of Unbound's configuration, and fails with
-    `unreadable_configuration` when the service can't read one of them.
+    Creating or changing a stub zone or an access control rule searches every file of Unbound's
+    configuration, and fails with `unreadable_configuration` when the service can't read one of them.
 
     ## Canonical forms
 
@@ -122,7 +122,16 @@ tags:
       `do-udp` and `so-sndbuf`. This version of the API doesn't define when such a change takes
       effect.
   - name: Access control rules
-    description: Which networks may query the resolver.
+    description: |-
+      Which networks may query the resolver.
+
+      Without any rule Unbound lets the resolver's own loopback addresses query it (`127.0.0.0/8`,
+      `::1` and `::ffff:127.0.0.1`) and refuses every other client, unless its configuration says
+      otherwise. A rule for one of these networks replaces the built-in one until it is deleted.
+
+      The service applies a rule as requested, including one that stops the caller or the resolver's
+      host from querying it. The API itself doesn't depend on these rules, so such a rule can still
+      be changed or deleted.
   - name: Private addresses
     description: Addresses that Unbound removes from the answers it gets.
   - name: Local zones
@@ -292,7 +301,11 @@ paths:
       operationId: createAccessControlRule
       tags: [Access control rules]
       summary: Create an access control rule
-      description: Unbound applies the most specific rule that covers a client's address.
+      description: >-
+        Unbound applies the most specific rule that covers a client's address. Creating fails with
+        `already_exists` when a file of Unbound's configuration has an `access-control` for the same
+        network, in any spelling. Settings that only tag a network or give it a view, such as
+        `access-control-tag`, don't count.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -371,7 +384,10 @@ paths:
       operationId: updateAccessControlRule
       tags: [Access control rules]
       summary: Change the action of an access control rule
-      description: To change the network, delete the rule and create another.
+      description: >-
+        To change the network, delete the rule and create another. Changing fails with
+        `already_exists` when another file of Unbound's configuration has a rule for this network;
+        delete this rule to leave only that one.
       x-required-scope: unbound:write
       requestBody:
         required: true
