@@ -240,6 +240,8 @@ func TestRefusesToStart(t *testing.T) {
 		{name: "unreadable certificate", change: func(f map[string]string) { f["tls-cert"] = "/no/such" }, message: "load the TLS certificate"},
 		{name: "no token key", change: func(f map[string]string) { delete(f, "token-key") }, message: "-token-key is required"},
 		{name: "unreadable token key", change: func(f map[string]string) { f["token-key"] = "/no/such" }, message: "read the token key"},
+		{name: "missing client authority", change: func(f map[string]string) { f["tls-client-ca"] = "/no/such" }, message: "read the client certificate authority"},
+		{name: "client authority without a certificate", change: func(f map[string]string) { f["tls-client-ca"] = "/dev/null" }, message: "no usable certificate"},
 		{name: "directory not included", change: func(f map[string]string) { f["config-dir"] = "/tmp" }, message: "the managed directory isn't included"},
 	}
 

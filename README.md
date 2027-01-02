@@ -68,6 +68,37 @@ unbound-manager -tls-cert server.crt -tls-key server.key -token-key tokens.pub
 specification lists the claims a token needs. The service doesn't issue tokens or certificates. Run
 `unbound-manager -help` for the other flags.
 
+## Client certificates
+
+A bearer token is enough by default. The service can also require a client certificate, so that a
+leaked token can't be used without the client's private key:
+
+```sh
+unbound-manager -tls-cert server.crt -tls-key server.key -token-key tokens.pub \
+    -tls-client-ca clients-ca.crt
+```
+
+The service then refuses, during the TLS handshake, every connection without a certificate that is
+signed by an authority in that file and hasn't expired. It checks the certificate when a connection
+opens. A certificate that lists extended key usages must include client authentication. Requests
+still need a token with the right scope.
+
+You have to:
+
+- Issue the certificates and give each client its own certificate and key.
+- Use an authority dedicated to this service. The service accepts every client certificate that the
+  authority signed, whatever name it holds.
+- Put the authority's certificate in the file, in PEM, and make it readable by the user that runs
+  the service. Leave the authority's private key off the resolver.
+- Restart the service after changing the file, which it reads only when it starts. To replace an
+  authority without locking clients out, list the old and the new certificate until every client
+  has moved.
+
+The service refuses to start if it can't read the file, if the file holds a damaged certificate or
+another kind of PEM block, or if none of its certificates is a certificate authority that is valid
+now and allowed to sign client certificates. It doesn't check revocation lists. To cut off a leaked
+certificate before it expires, replace the authority and reissue the other clients' certificates.
+
 ## Development
 
 ```sh
