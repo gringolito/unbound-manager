@@ -528,7 +528,11 @@ func TestFailedRollbackIsNotARejectedChange(t *testing.T) {
 				require.ErrorContains(t, err, "roll back "+filepath.Join(f.dir, "stub-zones.conf"))
 				assert.NotErrorAs(t, err, &rejected)
 				assert.Equal(t, tt.reloads, f.control.reloads)
-				assert.Equal(t, map[string]string{"lab.conf": labFile}, f.contents(t))
+				// The change stays recorded, so that the next one has Unbound load the previous files.
+				files := f.contents(t)
+				assert.Contains(t, files, "pending-change.json")
+				delete(files, "pending-change.json")
+				assert.Equal(t, map[string]string{"lab.conf": labFile}, files)
 			})
 		})
 	}
@@ -617,9 +621,10 @@ func TestChangeOutlivesTheRequest(t *testing.T) {
 
 	f := setup(t, nil)
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	m := manage(t, f, &hooked{onReload: func(int) { cancel() }})
 
-	require.NoError(t, f.manager.CreateStubZone(ctx, stubZone(t, "corp.lantern", "192.0.2.2")))
+	require.NoError(t, m.CreateStubZone(ctx, stubZone(t, "corp.lantern", "192.0.2.2")))
+	require.ErrorIs(t, ctx.Err(), context.Canceled, "the client went away during the change")
 }
 
 func TestKilledCommandIsNotAMessageFromUnbound(t *testing.T) {

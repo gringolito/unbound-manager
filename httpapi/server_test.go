@@ -451,6 +451,18 @@ func TestFailures(t *testing.T) {
 			log:  "level=WARN",
 		},
 		{
+			name: "no turn for the change", status: 409,
+			err:  fmt.Errorf("%w: %w", unbound.ErrNotStarted, context.DeadlineExceeded),
+			want: problem{Code: "conflicting_change", Detail: "Another change got in the way. Retry the request."},
+			log:  `level=WARN msg="request failed"`,
+		},
+		{
+			name: "the client gave up waiting", status: 409,
+			err:  fmt.Errorf("%w: %w", unbound.ErrNotStarted, context.Canceled),
+			want: problem{Code: "conflicting_change", Detail: "Another change got in the way. Retry the request."},
+			log:  `reason="the change didn't start: context canceled"`,
+		},
+		{
 			name: "rejected", err: &unbound.RejectedError{Output: []string{"error: one", "error: two"}}, status: 422,
 			want: problem{Code: "change_rejected", Detail: "Unbound rejected the change.", UnboundOutput: &[]string{"error: one", "error: two"}},
 			log:  "error: two",

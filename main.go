@@ -21,10 +21,10 @@ import (
 
 const (
 	readTimeout = 30 * time.Second
-	// Longer than a change and its rollback can take, so their result still reaches the client.
-	writeTimeout    = 4 * time.Minute
+	// Longer than reading a request and the longest change, so its result still reaches the client.
+	writeTimeout    = readTimeout + unbound.LongestChange + 15*time.Second
 	idleTimeout     = 2 * time.Minute
-	shutdownTimeout = 4 * time.Minute
+	shutdownTimeout = writeTimeout
 )
 
 type options struct {
@@ -102,6 +102,11 @@ func run(o options, log *slog.Logger) error {
 			log.Warn("couldn't close the managed directory", "error", err)
 		}
 	}()
+
+	// Before listening, so that no request reads a change that Unbound never confirmed.
+	if err := manager.Recover(context.Background()); err != nil {
+		return err
+	}
 
 	server := &http.Server{
 		Addr:              o.listen,
