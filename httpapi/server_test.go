@@ -519,7 +519,7 @@ func TestInvalidRuleInput(t *testing.T) {
 	tests := []struct {
 		name, method, path, body string
 		fields                   []string
-		// entry is the network that the log names, when the path has a valid one.
+		// entry is the network that the log names, when the request has a valid one.
 		entry string
 	}{
 		{name: "line break in the network", method: "POST", body: `{"network":"10.0.0.0/8\n","action":"allow"}`, fields: []string{"/network"}},
@@ -532,6 +532,7 @@ func TestInvalidRuleInput(t *testing.T) {
 		{name: "not an object", method: "POST", body: `[]`, fields: []string{""}},
 		{name: "change the network", method: "PUT", path: "/10.0.0.0/8", body: `{"network":"10.0.0.0/8","action":"allow"}`, fields: []string{"/network"}, entry: "10.0.0.0/8"},
 		{name: "path and body", method: "PUT", path: "/a/b", body: `{}`, fields: []string{"address", "prefixLength", "/action"}},
+		{name: "bad address with a valid length", method: "PUT", path: "/a/8", body: `{"action":"deny"}`, fields: []string{"address"}},
 		{name: "prefix in the address", method: "GET", path: "/10.0.0.0%2F8/8", fields: []string{"address"}},
 		{name: "length too long for IPv4", method: "GET", path: "/10.0.0.0/33", fields: []string{"prefixLength"}},
 		{name: "length too long for IPv6", method: "DELETE", path: "/::/129", fields: []string{"prefixLength"}},
@@ -585,16 +586,18 @@ func TestRuleFailures(t *testing.T) {
 		err                      error
 		status                   int
 		code                     string
+		// entry is the network that the log names. A list is about no one rule.
+		entry string
 	}{
-		{name: "read a missing rule", method: "GET", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found"},
-		{name: "update a missing rule", method: "PUT", path: rule, body: `{"action":"deny"}`, err: unbound.ErrNotFound, status: 404, code: "not_found"},
-		{name: "delete a missing rule", method: "DELETE", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found"},
+		{name: "read a missing rule", method: "GET", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
+		{name: "update a missing rule", method: "PUT", path: rule, body: `{"action":"deny"}`, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
+		{name: "delete a missing rule", method: "DELETE", path: rule, err: unbound.ErrNotFound, status: 404, code: "not_found", entry: "10.0.0.0/8"},
 		{
 			name: "create an existing rule", method: "POST", path: "/access-control-rules",
 			body: `{"network":"10.0.0.0/8","action":"deny"}`, err: &unbound.ExistsError{File: "/etc/unbound/m/lab.conf"},
-			status: 409, code: "already_exists",
+			status: 409, code: "already_exists", entry: "10.0.0.0/8",
 		},
-		{name: "delete rejected", method: "DELETE", path: rule, err: &unbound.RejectedError{}, status: 422, code: "change_rejected"},
+		{name: "delete rejected", method: "DELETE", path: rule, err: &unbound.RejectedError{}, status: 422, code: "change_rejected", entry: "10.0.0.0/8"},
 		{
 			name: "list unreadable", method: "GET", path: "/access-control-rules",
 			err: &unbound.UnreadableError{File: "/etc/unbound/m/x.conf", Err: assert.AnError}, status: 500, code: "unreadable_configuration",
@@ -613,10 +616,12 @@ func TestRuleFailures(t *testing.T) {
 			assert.Equal(t, tt.status, response.Code)
 			assert.Equal(t, tt.code, decode(t, body).Code)
 
-			// A list is about no one rule.
-			if tt.name != "list unreadable" {
-				assert.Contains(t, a.logs.String(), "entry=10.0.0.0/8 ")
+			if tt.entry == "" {
+				assert.NotContains(t, a.logs.String(), "entry=")
+				return
 			}
+
+			assert.Contains(t, a.logs.String(), "entry="+tt.entry+" ")
 		})
 	}
 }

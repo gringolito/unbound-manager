@@ -39,8 +39,9 @@ only:
 - `stub-zone:` clauses with `name` and `stub-addr`;
 - `server:` clauses with `access-control`.
 
-Write each value on the line of its setting, in a form that the API accepts. Unbound also takes
-spellings such as `10.0.0.0/08`, which the service reports as `unreadable_configuration`.
+Put each clause and each setting on a line of its own, with the setting's values on that line in a
+form that the API accepts. Unbound is less strict, and takes spellings such as `10.0.0.0/08`, which
+the service reports as `unreadable_configuration`.
 
 The service applies access control rules as they are requested, including one that stops a client,
 or the resolver's own host, from querying Unbound. Check that the rules you send leave your clients

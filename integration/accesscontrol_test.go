@@ -121,8 +121,8 @@ func TestAccessControlRuleLifecycle(t *testing.T) {
 			assert.Equal(t, http.StatusNotFound, status, body)
 
 			assert.Zero(t, e.unbound.restartCount())
-			assert.Contains(t, e.service.log.String(),
-				"operation=deleteAccessControlRule subject=ci-runner entry="+tt.network+" ")
+			assert.Regexp(t, `msg="change applied".*operation=deleteAccessControlRule subject=ci-runner entry=`+
+				tt.network+" ", e.service.log.String())
 		})
 	}
 }
