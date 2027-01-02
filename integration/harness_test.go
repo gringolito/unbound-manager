@@ -14,6 +14,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -360,19 +361,29 @@ func (e *env) token(scope string) string {
 func (e *env) call(method, path, body string) (int, string) {
 	e.t.Helper()
 
-	request, err := http.NewRequestWithContext(e.t.Context(), method, serviceURL+path, strings.NewReader(body))
+	status, data, err := e.send(method, path, body, e.token("unbound:write"))
 	require.NoError(e.t, err)
-	request.Header.Set("Authorization", "Bearer "+e.token("unbound:write"))
+
+	return status, data
+}
+
+// send makes one request without failing the test, so that it can run on any goroutine.
+func (e *env) send(method, path, body, token string) (int, string, error) {
+	request, err := http.NewRequestWithContext(e.t.Context(), method, serviceURL+path, strings.NewReader(body))
+	if err != nil {
+		return 0, "", err
+	}
+
+	request.Header.Set("Authorization", "Bearer "+token)
 
 	response, err := e.client.Do(request)
-	require.NoError(e.t, err)
-
-	defer func() { assert.NoError(e.t, response.Body.Close()) }()
+	if err != nil {
+		return 0, "", err
+	}
 
 	data, err := io.ReadAll(response.Body)
-	require.NoError(e.t, err)
 
-	return response.StatusCode, string(data)
+	return response.StatusCode, string(data), errors.Join(err, response.Body.Close())
 }
 
 // supervisor restarts Unbound when it fails, as systemd does with Ubuntu's unit.

@@ -142,7 +142,7 @@ func (h *handler) fail(
 	if p.Status >= http.StatusInternalServerError {
 		log.ErrorContext(ctx, "request failed", append(attrs, "error", cause)...)
 	} else {
-		if p.Status == http.StatusUnauthorized {
+		if p.Status == http.StatusUnauthorized || p.Code == "conflicting_change" {
 			attrs = append(attrs, "reason", cause)
 		}
 

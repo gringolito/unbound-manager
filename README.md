@@ -32,6 +32,25 @@ You can edit the files in the directory by hand. They must be readable by everyo
 hold only stub zones with `name` and `stub-addr`, and a change through the API rewrites the file
 that holds the zone, without its comments.
 
+## How changes are applied
+
+The service applies one change at a time. The others wait for their turn, and one that is still
+waiting after 45 seconds fails with `conflicting_change` without writing anything.
+
+While a change is being applied, the service keeps the previous file in `pending-change.json`, in
+its directory. If the service stops before Unbound has confirmed the change, the next start puts the
+previous file back and reloads Unbound. You don't have to do anything, and you should leave
+`pending-change.json` alone. A settings file that you edit by hand in the meantime is kept as you
+left it.
+
+If Unbound is stopped at that start, the service waits up to 90 seconds for it before it listens,
+and the next change has Unbound load the previous file. If the service can't read
+`pending-change.json` or put the file back, it doesn't start, and its log says why.
+
+The service doesn't restart Unbound. Leave that to systemd, or to whatever you run Unbound under: a
+change that makes Unbound exit is undone only once Unbound is running again. If it stays down, check
+it and start it yourself.
+
 ## Running
 
 The service needs no root. Its user has to be in the `unbound` group, to use Unbound's control
@@ -81,7 +100,8 @@ certificate before it expires, replace the authority and reissue the other clien
 ```sh
 go test -race ./...
 golangci-lint run --build-tags=integration
-./integration/run.sh # against a real Unbound, in a container
+./integration/run.sh # against Ubuntu 24.04's Unbound, in a container
+./integration/run.sh latest # against the latest Unbound release, built from source
 npx @stoplight/spectral-cli@6.17.1 lint api/openapi.yaml --fail-severity=warn
 ```
 

@@ -52,6 +52,14 @@ func problemFor(err error) problem {
 		}
 	}
 
+	if errors.Is(err, unbound.ErrNotStarted) {
+		return problem{
+			Status: http.StatusConflict,
+			Code:   "conflicting_change",
+			Detail: "Another change got in the way. Retry the request.",
+		}
+	}
+
 	if rejected, ok := errors.AsType[*unbound.RejectedError](err); ok {
 		return rejectedProblem(rejected)
 	}
