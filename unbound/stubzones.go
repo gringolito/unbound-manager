@@ -24,8 +24,8 @@ type ExistsError struct{ File string }
 
 func (e *ExistsError) Error() string { return "already declared in " + e.File }
 
-// UnreadableError is a managed file that can't be read as settings, or that Unbound may not be able
-// to read.
+// UnreadableError is a part of the configuration that isn't valid, or that the service or Unbound
+// may not be able to read.
 type UnreadableError struct {
 	File string
 	Err  error
@@ -125,6 +125,10 @@ func (m *Manager) CreateStubZone(ctx context.Context, zone conf.StubZone) error 
 			return edit{}, &ExistsError{File: filepath.Join(m.dir, file.name)}
 		}
 
+		if err := m.stubZoneElsewhere(zone.Name); err != nil {
+			return edit{}, err
+		}
+
 		var zones []conf.StubZone
 
 		if i := slices.IndexFunc(files, func(f zoneFile) bool { return f.name == stubZonesFile }); i >= 0 {
@@ -132,6 +136,41 @@ func (m *Manager) CreateStubZone(ctx context.Context, zone conf.StubZone) error 
 		}
 
 		return edit{file: stubZonesFile, content: conf.RenderStubZones(append(zones, zone)), zone: zone.Name}, nil
+	})
+}
+
+// stubZoneElsewhere fails when a file the service doesn't own has a zone of this name. Besides a
+// second stub zone, Unbound uses a forward or authoritative zone instead of the stub zone, and a
+// response policy zone that answers queries itself.
+func (m *Manager) stubZoneElsewhere(name conf.Name) error {
+	const rpz = "rpz"
+
+	// The clause numbers of the response policy zones seen to have the name, and to answer.
+	named, answering := 0, 0
+
+	return m.declaredElsewhere(func(s conf.Statement) bool {
+		switch s.Clause {
+		case "stub-zone", "forward-zone", "auth-zone":
+		case rpz:
+			if s.Key == "for-downstream" && s.Values[0] == "yes" {
+				answering = s.Block
+				return named == s.Block
+			}
+		default:
+			return false
+		}
+
+		if s.Key != "name" {
+			return false
+		}
+
+		if declared, ok := conf.DeclaredName(s.Values[0]); !ok || declared != name {
+			return false
+		}
+
+		named = s.Block
+
+		return s.Clause != rpz || answering == s.Block
 	})
 }
 
@@ -145,6 +184,10 @@ func (m *Manager) UpdateStubZone(ctx context.Context, zone conf.StubZone) error 
 		file, i, found := find(files, zone.Name)
 		if !found {
 			return edit{}, ErrNotFound
+		}
+
+		if err := m.stubZoneElsewhere(zone.Name); err != nil {
+			return edit{}, err
 		}
 
 		file.zones[i] = zone

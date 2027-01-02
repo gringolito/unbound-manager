@@ -28,6 +28,10 @@ include-toplevel: "/etc/unbound/unbound-manager.d/*.conf"
 
 The line has to be in that file itself. The service refuses to start without it.
 
+The service reads the rest of Unbound's configuration to refuse a zone that is already declared
+there. Make every file and directory that it includes readable by the user that runs the service.
+Otherwise creating or changing a zone fails, and the error names the file.
+
 You can edit the files in the directory by hand. They must be readable by everyone (mode 644), may
 hold only stub zones with `name` and `stub-addr`, and a change through the API rewrites the file
 that holds the zone, without its comments.

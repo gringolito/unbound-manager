@@ -40,8 +40,12 @@ info:
     The API reads and changes the entries that it manages, including edits made to them by hand on the
     resolver. Entries declared elsewhere in Unbound's configuration aren't listed and can't be changed
     or deleted. Creating one of them fails with `already_exists`, and the error says which file has it.
-    Server options differ: one that is declared elsewhere can still be set, unless that declaration
-    overrides the API's value.
+    So does changing an entry the API manages that is also declared elsewhere. Deleting it works, and
+    leaves the other declaration. Server options differ: one that is declared elsewhere can still be
+    set, unless that declaration overrides the API's value.
+
+    Creating or changing a stub zone searches every file of Unbound's configuration, and fails with
+    `unreadable_configuration` when the service can't read one of them.
 
     ## Canonical forms
 
@@ -88,7 +92,7 @@ info:
     | 409    | `already_exists`           | The file `file` already declares or overrides it.    |
     | 409    | `conflicting_change`       | Another change got in the way. Retry the request.    |
     | 422    | `change_rejected`          | Unbound rejected the change. See `unboundOutput`.    |
-    | 500    | `unreadable_configuration` | `file` isn't valid as settings, or Unbound can't read it. |
+    | 500    | `unreadable_configuration` | `file` is invalid, or can't be read.                 |
     | 500    | `internal_error`           | The service failed. Quote `requestId` when reporting.|
 
     ## Compatibility
@@ -967,7 +971,11 @@ paths:
       summary: Create a stub zone
       description: >-
         Sends the queries for a zone to the given servers, on port 53. A local zone may have the same
-        name. Unbound doesn't query loopback addresses unless its configuration allows it.
+        name. Creating fails with `already_exists` when a file of Unbound's configuration has a stub,
+        forward or authoritative zone with this name, or a response policy zone with this name and
+        `for-downstream: yes`, since Unbound would use only one of them. Names are compared without
+        regard to case or a trailing dot. Unbound doesn't query loopback addresses unless its
+        configuration allows it.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -1043,7 +1051,10 @@ paths:
       operationId: updateStubZone
       tags: [Stub zones]
       summary: Change the servers of a stub zone
-      description: To change the name, delete the zone and create another.
+      description: >-
+        To change the name, delete the zone and create another. Changing fails with `already_exists`
+        when another file of Unbound's configuration has a zone with this name that would stop a zone
+        from being created; delete this zone to leave only that one.
       x-required-scope: unbound:write
       requestBody:
         required: true
@@ -1541,8 +1552,8 @@ components:
       type: string
       description: >-
         Path of a file on the resolver. With `already_exists`, the file that declares the entry or
-        overrides the option. With `unreadable_configuration`, the file that isn't valid as settings
-        or that Unbound may not be able to read.
+        overrides it. With `unreadable_configuration`, the file or directory that isn't valid as
+        settings or that the service or Unbound may not be able to read.
       pattern: ^/[^\r\n]*$
       not:
         pattern: '[\r\n]'
